@@ -2,7 +2,7 @@
 
 A waveform viewer and calculator for ngspice raw files, written in Rust (egui).
 
-![AC analysis in three strips (dB, phase, current) with vertical, horizontal and point markers and their difference](docs/ac-markers.png)
+![AC analysis in three strips (dB, phase, current): a vertical marker, a horizontal marker at -3 dB, two point markers and the difference between them](docs/ac-markers.png)
 
 ![Transient analysis: a small file is plotted on open, voltages and currents in separate strips](docs/transient.png)
 
