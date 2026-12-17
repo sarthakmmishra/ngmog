@@ -120,7 +120,13 @@ struct Page {
     markers: Vec<Marker>,
     #[serde(default)]
     xv: HashMap<String, XView>,
+    /// Marker difference shown: (from, to) marker ids.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delta: Option<(u64, u64)>,
 }
+
+/// One undo step of the active tab: its strips, markers and marker difference.
+type Snap = (Vec<Strip>, Vec<Marker>, Option<(u64, u64)>);
 
 #[derive(Serialize, Deserialize, Default)]
 struct Session {
@@ -304,6 +310,10 @@ pub struct App {
     sel_marker: Option<u64>,
     /// Difference readout between two markers: (from, to).
     delta: Option<(u64, u64)>,
+    undo: Vec<Snap>,
+    redo: Vec<Snap>,
+    /// Last small edit (arrow key, colour drag): edits within 0.7 s are one undo step.
+    undo_burst: Instant,
     /// The saved UI size was applied once; later differences come from ctrl +/-.
     scale_applied: bool,
     /// Files loading on background threads: (path, is a reload, result).
@@ -434,6 +444,9 @@ impl App {
             show_settings: false,
             sel_marker: None,
             delta: None,
+            undo: vec![],
+            redo: vec![],
+            undo_burst: Instant::now(),
             scale_applied: false,
             loading: vec![],
             session_tried: false,
@@ -802,6 +815,7 @@ impl App {
         p.strips = std::mem::take(&mut self.strips);
         p.markers = std::mem::take(&mut self.markers);
         p.xv = std::mem::take(&mut self.xv);
+        p.delta = self.delta.take();
         p.cur_strip = self.cur_strip;
     }
 
@@ -812,13 +826,16 @@ impl App {
         self.strips = std::mem::take(&mut p.strips);
         self.markers = std::mem::take(&mut p.markers);
         self.xv = std::mem::take(&mut p.xv);
+        self.delta = p.delta.take();
         if self.strips.is_empty() {
             self.strips.push(Strip::default());
         }
         self.cur_strip = p.cur_strip.min(self.strips.len() - 1);
         self.selected = None;
         self.hover = None;
+        self.sel_marker = None;
         self.zoom_hist.clear();
+        self.forget_undo();
     }
 
     fn switch_page(&mut self, i: usize) {
@@ -844,8 +861,10 @@ impl App {
 
     fn close_page(&mut self, i: usize) {
         if self.pages.len() == 1 {
+            self.checkpoint();
             self.strips = vec![Strip::default()];
             self.markers.clear();
+            self.delta = None;
             self.cur_strip = 0;
             return;
         }
@@ -882,6 +901,7 @@ impl App {
         // V and A (or dB and °) on one Y axis make neither readable: give the new unit its own strip.
         let su = self.strip_unit(self.cur_strip);
         let other_unit = !su.is_empty() && !t.unit.is_empty() && su != t.unit;
+        let pre = self.snap();
         if (mode == PlotMode::NewStrip || other_dom || other_unit) && !self.strips[self.cur_strip].traces.is_empty() {
             self.strips.push(Strip::default());
             self.cur_strip = self.strips.len() - 1;
@@ -889,6 +909,7 @@ impl App {
         let log = t.curves.first().is_some_and(|c| c.log_x);
         self.selected = Some(t.id);
         self.status = format!("Plotted {} [{}]", t.expr, t.plot);
+        self.push_undo(pre);
         self.strips[self.cur_strip].traces.push(t);
         if self.xv.get(&dom).is_none_or(|x| x.log != log) {
             self.fit_dom(&dom);
@@ -993,7 +1014,95 @@ impl App {
         self.strips.iter().enumerate().find_map(|(i, s)| s.traces.iter().find(|t| t.id == id).map(|t| (i, t)))
     }
 
+    // ---- undo ------------------------------------------------------------
+
+    fn snap(&self) -> Snap {
+        (self.strips.clone(), self.markers.clone(), self.delta)
+    }
+
+    fn push_undo(&mut self, s: Snap) {
+        self.undo.push(s);
+        if self.undo.len() > 100 {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+    }
+
+    /// Remember the active tab before an edit, so ctrl-Z can bring it back.
+    fn checkpoint(&mut self) {
+        let s = self.snap();
+        self.push_undo(s);
+    }
+
+    /// One undo step for a burst of small edits.
+    fn checkpoint_burst(&mut self) {
+        if self.undo_burst.elapsed() > Duration::from_millis(700) {
+            self.checkpoint();
+        }
+        self.undo_burst = Instant::now();
+    }
+
+    fn forget_undo(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+    }
+
+    fn undo(&mut self) {
+        match self.undo.pop() {
+            Some(s) => {
+                let now = self.snap();
+                self.redo.push(now);
+                self.restore(s);
+                self.status = "Undone (ctrl-shift-Z redoes)".into();
+            }
+            None => self.status = "Nothing to undo".into(),
+        }
+    }
+
+    fn redo(&mut self) {
+        match self.redo.pop() {
+            Some(s) => {
+                let now = self.snap();
+                self.undo.push(now);
+                self.restore(s);
+                self.status = "Redone".into();
+            }
+            None => self.status = "Nothing to redo".into(),
+        }
+    }
+
+    /// Put a snapshot back. Traces are evaluated again: the files may have been reloaded since.
+    fn restore(&mut self, (mut strips, markers, delta): Snap) {
+        for t in strips.iter_mut().flat_map(|s| &mut s.traces) {
+            self.eval_trace(t);
+        }
+        if strips.is_empty() {
+            strips.push(Strip::default());
+        }
+        self.strips = strips;
+        self.markers = markers;
+        self.delta = delta;
+        self.cur_strip = self.cur_strip.min(self.strips.len() - 1);
+        if self.selected.is_some_and(|id| self.find_trace(id).is_none()) {
+            self.selected = None;
+        }
+    }
+
+    fn clear_markers(&mut self) {
+        if !self.markers.is_empty() {
+            self.checkpoint();
+            self.markers.clear();
+            self.delta = None;
+        }
+    }
+
+    fn delete_marker(&mut self, id: u64) {
+        self.checkpoint();
+        self.markers.retain(|m| m.id != id);
+    }
+
     fn remove_trace(&mut self, id: u64) {
+        self.checkpoint();
         for s in &mut self.strips {
             s.traces.retain(|t| t.id != id);
         }
@@ -1004,6 +1113,7 @@ impl App {
     }
 
     fn remove_empty_strips(&mut self) {
+        self.checkpoint();
         let mut idx = 0;
         let mut map = vec![];
         self.strips.retain(|s| {
@@ -1194,6 +1304,7 @@ impl App {
             cur_strip: self.cur_strip,
             markers: self.markers.clone(),
             xv: self.xv.clone(),
+            delta: self.delta,
         };
         let s = Session {
             files: self.data.iter().map(|d| d.path.canonicalize().unwrap_or_else(|_| d.path.clone())).collect(),
@@ -1245,7 +1356,7 @@ impl App {
                     t.file = s.trace_files.get(si).and_then(|v| v.get(ti)).copied().unwrap_or(0);
                 }
             }
-            pages.push(Page { name: "Page 1".into(), strips, cur_strip: 0, markers: s.markers, xv: s.xv });
+            pages.push(Page { name: "Page 1".into(), strips, cur_strip: 0, markers: s.markers, xv: s.xv, delta: None });
         }
         // Re-bind trace files by position in the saved list. A file that is gone
         // leaves the trace unbound ("file not open"), never silently bound to
@@ -1315,6 +1426,7 @@ impl App {
     // ---- markers -------------------------------------------------------
 
     fn new_marker(&mut self, prefix: &str, kind: MKind) {
+        self.checkpoint();
         let n = (1..).find(|k| !self.markers.iter().any(|m| m.name == format!("{prefix}{k}"))).unwrap();
         self.markers.push(Marker { id: self.next_id, name: format!("{prefix}{n}"), kind, color: None });
         self.sel_marker = Some(self.next_id);
@@ -1579,6 +1691,7 @@ const KEYS: &[(&str, &str)] = &[
     ("right-click in plot", "markers here, zoom out / back, fit; on a trace or legend: statistics, FFT, SNR/SINAD/SFDR/ENOB, runs shown, compare with another file, remove"),
     ("ctrl-click legend", "statistics of that trace over the visible range (avg, rms, min, max, pp, integral)"),
     ("click a run in the legend", "hide / show that run of a sweep"),
+    ("ctrl-Z  /  ctrl-shift-Z", "undo / redo: traces, strips, markers, runs shown, differences"),
     ("Backspace", "zoom back"),
     ("F", "fit all"),
     ("V", "vertical marker at pointer (reads every trace)"),
@@ -1708,6 +1821,16 @@ impl App {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 });
+                ui.menu_button("Edit", |ui| {
+                    if ui.add_enabled(!self.undo.is_empty(), egui::Button::new("Undo   ctrl-Z")).clicked() {
+                        self.undo();
+                        ui.close();
+                    }
+                    if ui.add_enabled(!self.redo.is_empty(), egui::Button::new("Redo   ctrl-shift-Z")).clicked() {
+                        self.redo();
+                        ui.close();
+                    }
+                });
                 ui.menu_button("View", |ui| {
                     if ui.button(format!("{}  Settings…", icon::GEAR)).clicked() {
                         self.show_settings = true;
@@ -1747,13 +1870,15 @@ impl App {
                         ui.close();
                     }
                     if ui.button("Clear all traces").clicked() {
+                        self.checkpoint();
                         self.strips = vec![Strip::default()];
                         self.cur_strip = 0;
                         self.markers.clear();
+                        self.delta = None;
                         ui.close();
                     }
                     if ui.button("Clear markers").clicked() {
-                        self.markers.clear();
+                        self.clear_markers();
                         ui.close();
                     }
                     ui.separator();
@@ -1840,7 +1965,7 @@ impl App {
             }
         }
         if tool_btn(ui, icon::BROOM, "Clear markers (shift-D)", false, !self.markers.is_empty(), None).clicked() {
-            self.markers.clear();
+            self.clear_markers();
         }
         gap(ui);
         if tool_btn(ui, icon::GEAR, "Settings", self.show_settings, true, None).clicked() {
@@ -2106,6 +2231,7 @@ impl App {
     }
 
     fn close_file(&mut self, i: usize) {
+        self.forget_undo(); // snapshots name files by index
         self.data.remove(i);
         let fix = |strips: &mut Vec<Strip>, markers: &mut Vec<Marker>| {
             for s in strips.iter_mut() {
@@ -2478,6 +2604,8 @@ impl App {
         let pos = self.plot_rects.first().map(|r| r.right_top() + vec2(-250.0, 8.0));
         let mut open = true;
         let mut delete = false;
+        let pre = self.snap();
+        let mut edited = false;
         let m = &mut self.markers[i];
         let mut w = egui::Window::new(format!("Marker {}", m.name)).id(egui::Id::unique("marker_edit")).open(&mut open).resizable(false).collapsible(false);
         if let Some(p) = pos {
@@ -2486,7 +2614,7 @@ impl App {
         w.show(ctx, |ui| {
             egui::Grid::new("marker_edit_grid").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                 ui.label("Name");
-                ui.add(TextEdit::singleline(&mut m.name).desired_width(120.0));
+                edited |= ui.add(TextEdit::singleline(&mut m.name).desired_width(120.0)).gained_focus();
                 ui.end_row();
                 ui.label(what);
                 let v = match &mut m.kind {
@@ -2494,7 +2622,7 @@ impl App {
                     MKind::H { y, .. } => y,
                 };
                 let u = unit.clone();
-                ui.add(
+                let r = ui.add(
                     egui::DragValue::new(v)
                         .speed((span.abs() / 400.0).max(f64::MIN_POSITIVE))
                         .custom_formatter(move |v, _| eng(v, &u))
@@ -2504,6 +2632,7 @@ impl App {
                         }),
                 )
                 .on_hover_text("Drag, or click and type a value such as 1.5u");
+                edited |= r.drag_started() || r.gained_focus();
                 ui.end_row();
                 if !info.is_empty() {
                     ui.label("on");
@@ -2515,9 +2644,11 @@ impl App {
                     let mut c = m.color.map_or(default, |[r, g, b]| Color32::from_rgb(r, g, b));
                     if ui.color_edit_button_srgba(&mut c).changed() {
                         m.color = Some([c.r(), c.g(), c.b()]);
+                        edited = true;
                     }
                     if m.color.is_some() && ui.small_button("theme").clicked() {
                         m.color = None;
+                        edited = true;
                     }
                 });
                 ui.end_row();
@@ -2538,6 +2669,13 @@ impl App {
                 delete = true;
             }
         });
+        if edited || delete || delta_to != delta_was {
+            // A colour drag is many changes: one undo step.
+            if self.undo_burst.elapsed() > Duration::from_millis(700) {
+                self.push_undo(pre);
+            }
+            self.undo_burst = Instant::now();
+        }
         if delta_to != delta_was {
             self.delta = delta_to.map(|t| (id, t));
         }
@@ -2557,7 +2695,7 @@ impl App {
                 ui.ctx().copy_text(format!("marker\ttrace\tx\ty\n{t}"));
             }
             if ui.button("Clear markers").clicked() {
-                self.markers.clear();
+                self.clear_markers();
             }
         });
         let rows = self.marker_rows();
@@ -2694,7 +2832,7 @@ impl App {
         let (keys, m) = ctx.input(|i| {
             let k: Vec<Key> = [
                 Key::V, Key::H, Key::M, Key::D, Key::F, Key::N, Key::E, Key::R, Key::Delete, Key::Backspace, Key::F1, Key::F5,
-                Key::Escape, Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown,
+                Key::Escape, Key::Z, Key::Y, Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown,
             ]
             .into_iter()
             .filter(|k| i.key_pressed(*k))
@@ -2705,6 +2843,9 @@ impl App {
         for k in keys {
             match k {
                 Key::F1 => self.show_help = !self.show_help,
+                Key::Z if m.command && m.shift => self.redo(),
+                Key::Z if m.command => self.undo(),
+                Key::Y if m.command => self.redo(),
                 Key::F5 if !self.netlist.trim().is_empty() => self.start_run(PathBuf::from(self.netlist.trim()), ctx),
                 Key::R if m.command => (0..self.data.len()).for_each(|i| self.reload(i)),
                 Key::F => self.fit(),
@@ -2719,7 +2860,7 @@ impl App {
                 }
                 Key::Delete => {
                     if let Some(id) = self.sel_marker.take() {
-                        self.markers.retain(|m| m.id != id);
+                        self.delete_marker(id);
                     } else if let Some(id) = self.selected {
                         self.remove_trace(id);
                     }
@@ -2732,12 +2873,15 @@ impl App {
                         Key::ArrowUp => (0.0, -step),
                         _ => (0.0, step),
                     };
+                    if self.sel_marker.is_some() {
+                        self.checkpoint_burst();
+                    }
                     self.nudge_marker(dx, dy);
                 }
-                Key::D if m.shift => self.markers.clear(),
+                Key::D if m.shift => self.clear_markers(),
                 Key::D => {
                     if let Some(id) = hover.and_then(|h| self.marker_at(h.pos)) {
-                        self.markers.retain(|m| m.id != id);
+                        self.delete_marker(id);
                     }
                 }
                 Key::V | Key::H | Key::M => {
@@ -2907,6 +3051,7 @@ impl App {
             let start = p - resp.drag_delta();
             self.drag = match self.hit_marker(start, &rects, &yvs) {
                 Some(id) if resp.drag_started_by(PointerButton::Primary) => {
+                    self.checkpoint();
                     self.sel_marker = Some(id);
                     Some(Drag::Marker(id))
                 }
@@ -2999,12 +3144,14 @@ impl App {
                 if ui.input(|i| i.modifiers.command)
                     && let Some(from) = self.sel_marker.filter(|&f| f != id)
                 {
+                    self.checkpoint();
                     self.delta = Some((from, id));
                 }
                 self.sel_marker = Some(id);
                 self.selected = None;
             } else if let Some(&(_, id, m)) = self.member_hits.iter().find(|(r, ..)| r.contains(p)) {
                 // Click a run in the legend to hide or show it.
+                self.checkpoint();
                 if let Some(t) = self.strips.iter_mut().flat_map(|s| &mut s.traces).find(|t| t.id == id) {
                     if let Some(i) = t.hidden.iter().position(|&h| h == m) {
                         t.hidden.remove(i);
@@ -3172,6 +3319,8 @@ impl App {
 
     fn plot_menu(&mut self, resp: &egui::Response, rects: &[Rect], yvs: &[YView]) {
         let Some(h) = self.menu_at else { return };
+        let pre = self.snap(); // for edits made inside the menu (runs shown)
+        let mut runs_changed = false;
         let marker = self.hit_marker(h.pos, rects, yvs);
         let near = rects.get(h.strip).and_then(|r| self.nearest_curve(h.strip, h.pos, *r, &yvs[h.strip])).filter(|c| c.2 < 12.0).map(|c| c.0);
         // A legend entry, else the curve under the pointer.
@@ -3199,6 +3348,7 @@ impl App {
                 && m != r
                 && ui.button(format!("{}  Difference from the selected marker   ctrl-click", icon::ARROWS_LEFT_RIGHT)).clicked()
             {
+                self.checkpoint();
                 self.delta = Some((r, m));
                 ui.close();
             }
@@ -3229,15 +3379,18 @@ impl App {
                         ui.horizontal(|ui| {
                             if ui.button("All").clicked() {
                                 t.hidden.clear();
+                                runs_changed = true;
                             }
                             if ui.button("None").clicked() {
                                 t.hidden = (0..t.curves.len()).collect();
+                                runs_changed = true;
                             }
                         });
                         egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                             for (m, c) in t.curves.iter().enumerate() {
                                 let mut on = !t.hidden.contains(&m);
                                 if ui.checkbox(&mut on, &c.label).changed() {
+                                    runs_changed = true;
                                     if on {
                                         t.hidden.retain(|&k| k != m);
                                     } else {
@@ -3285,11 +3438,18 @@ impl App {
                 ui.close();
             }
         });
+        if runs_changed {
+            self.push_undo(pre);
+        }
         if let Some(t) = tool {
             self.place_marker(t, h, false);
         }
         match act {
-            1 => self.markers.retain(|m| Some(m.id) != marker),
+            1 => {
+                if let Some(id) = marker {
+                    self.delete_marker(id);
+                }
+            }
             2 => {
                 if let Some((id, ..)) = near {
                     self.remove_trace(id);

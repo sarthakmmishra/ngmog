@@ -80,6 +80,7 @@ to rename it, right-click to duplicate or close, ctrl-PgUp/PgDn to switch.
 | ctrl-click a legend entry | statistics over the visible range: avg, rms, min, max, pp, integral |
 | click a run in the legend | hide / show that run of a sweep |
 | F / Backspace | fit all / zoom back |
+| ctrl-Z / ctrl-shift-Z | undo / redo changes to traces, strips, markers, runs shown and differences |
 | click trace or legend, Del | select, remove |
 | N | new strip |
 
@@ -211,7 +212,7 @@ answers late. Any local program can connect while it listens.
 
 ## Sessions
 
-Tabs, traces, strips, markers, definitions, measures, hidden runs and zoom are saved on exit to
+Tabs, traces, strips, markers and their difference, definitions, measures, hidden runs and zoom are saved on exit to
 `<first file>.raw.ngmog.json` and restored when that file is opened again
 (*File ▸ Save session* saves now).
 
