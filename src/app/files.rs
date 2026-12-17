@@ -54,12 +54,15 @@ impl App {
     /// An open file by path or name, else open it (small files only: the reply can't wait).
     pub(super) fn find_or_open(&mut self, f: &str) -> Option<usize> {
         let p = PathBuf::from(f);
-        let by_name = |d: &Dataset| same_file(&d.path, &p) || d.file_name() == p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        // A bare name matches an open file of that name; a path must be that file.
+        let bare = p.parent().is_none_or(|d| d.as_os_str().is_empty());
+        let by_name = |d: &Dataset| same_file(&d.path, &p) || (bare && d.file_name() == f);
         if let Some(i) = self.data.iter().position(by_name) {
             self.reload(i);
             return Some(i);
         }
-        if !p.exists() {
+        // Socket clients may name anything: only regular files, and not ones that would stall the UI.
+        if !std::fs::metadata(&p).is_ok_and(|m| m.is_file()) || is_big(&p) {
             return None;
         }
         self.open_sync(&p);
@@ -97,6 +100,26 @@ impl App {
         let f = self.data.len() - 1;
         self.sel = (f, self.data[f].plots.len() - 1);
         self.watch(&path);
+        self.try_session();
+    }
+
+    /// The first file's saved session, once: on the first open however the file came
+    /// (command line, menu, drop, a run, the socket, a background load).
+    pub(super) fn try_session(&mut self) {
+        if !self.session_tried && let Some(first) = self.data.first().map(|d| d.path.clone()) {
+            self.load_session(&first);
+            self.auto_plot();
+        }
+    }
+
+    /// Open several files; the session is looked for once all of them are in.
+    pub(super) fn open_many(&mut self, paths: &[PathBuf]) {
+        let tried = std::mem::replace(&mut self.session_tried, true);
+        for p in paths {
+            self.open(p);
+        }
+        self.session_tried = tried;
+        self.try_session();
     }
 
     pub(super) fn reload(&mut self, i: usize) {
@@ -139,14 +162,7 @@ impl App {
             let open = self.data.iter().position(|d| same_file(&d.path, &path));
             match (r, open) {
                 (Ok(d), Some(i)) if replace => self.finish_reload(i, d),
-                (Ok(d), None) => {
-                    self.add_dataset(d);
-                    if !self.session_tried {
-                        let first = self.data[0].path.clone();
-                        self.load_session(&first);
-                        self.auto_plot();
-                    }
-                }
+                (Ok(d), None) => self.add_dataset(d),
                 (Ok(_), Some(_)) => {}
                 (Err(e), _) => self.status = format!("Error loading {}: {e:#}", path.display()),
             }
@@ -255,16 +271,8 @@ impl App {
             self.run_rx = None;
             self.run_cancel = None;
             self.pending_reload.clear();
-            let was_empty = self.data.is_empty();
-            for r in &raws {
-                if r.exists() {
-                    self.open(r);
-                }
-            }
-            if was_empty && !self.session_tried && let Some(first) = self.data.first().map(|d| d.path.clone()) {
-                self.load_session(&first);
-                self.auto_plot();
-            }
+            let found: Vec<PathBuf> = raws.iter().filter(|r| r.exists()).cloned().collect();
+            self.open_many(&found);
             self.status = if !ok {
                 "ngspice FAILED (see the log)".to_string()
             } else if raws.is_empty() {
@@ -431,9 +439,8 @@ impl App {
     }
 
     pub(super) fn open_dialog(&mut self) {
-        for p in rfd::FileDialog::new().add_filter("ngspice raw", &["raw"]).add_filter("all", &["*"]).pick_files().unwrap_or_default() {
-            self.open(&p);
-        }
+        let picked = rfd::FileDialog::new().add_filter("ngspice raw", &["raw"]).add_filter("all", &["*"]).pick_files().unwrap_or_default();
+        self.open_many(&picked);
     }
 
     pub(super) fn pick_netlist(&mut self) {
@@ -445,19 +452,20 @@ impl App {
     /// Raw files dropped on the window open; a dropped netlist is selected and run.
     pub(super) fn dropped_files(&mut self, ctx: &egui::Context) {
         let paths: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
-        for p in paths {
-            if is_netlist(&p) {
-                self.netlist = p.display().to_string();
-                self.start_run(p, ctx);
-            } else {
-                self.open(&p);
-            }
+        let (nets, raws): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|p| is_netlist(p));
+        self.open_many(&raws);
+        for p in nets {
+            self.netlist = p.display().to_string();
+            self.start_run(p, ctx);
         }
     }
 
     pub(super) fn close_file(&mut self, i: usize) {
         self.forget_undo(); // snapshots name files by index
         self.data.remove(i);
+        if self.data.is_empty() {
+            self.session_tried = false;
+        }
         let fix = |strips: &mut Vec<Strip>, markers: &mut Vec<Marker>| {
             for s in strips.iter_mut() {
                 s.traces.retain(|t| t.file != i);

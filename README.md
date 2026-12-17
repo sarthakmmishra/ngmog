@@ -46,7 +46,7 @@ is used — use the calculator instead, or write the raw from a `.control` block
 Open raw files are watched: re-running a simulation anywhere reloads them, keeping
 traces, markers and definitions (traces are re-bound by name). The curves from before
 the reload stay on screen faintly, to compare with the new run (*View ▸ Clear previous
-run*, or turn it off there). The ■ button stops a running ngspice.
+run*, or turn it off in *View ▸ Settings*). The ■ button stops a running ngspice.
 
 Raw files over 16 MiB load in the background. Long traces are drawn from a min/max
 pyramid, so zooming a million-point transient stays smooth.
@@ -212,7 +212,7 @@ answers late. Any local program can connect while it listens.
 
 ## Sessions
 
-Tabs, traces, strips, markers and their difference, definitions, measures, hidden runs and zoom are saved on exit to
+Tabs, traces, strips, markers and their difference, definitions, measures, hidden runs and the X zoom are saved on exit to
 `<first file>.raw.ngmog.json` and restored when that file is opened again
 (*File ▸ Save session* saves now).
 

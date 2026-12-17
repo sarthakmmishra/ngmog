@@ -469,10 +469,23 @@ impl App {
             self.insert_calc(&s);
         }
         if let Some(id) = self.stats {
-            let Some((title, rows)) = self.stats_rows(id) else {
+            let key = self.find_trace(id).and_then(|(s, t)| {
+                let xv = self.xview(s)?;
+                let data = t.curves.iter().map(|c| std::sync::Arc::as_ptr(&c.y) as *const f64 as usize).collect();
+                Some((id, xv.x0, xv.x1, t.hidden.clone(), data))
+            });
+            let Some(key) = key else {
                 self.stats = None;
                 return;
             };
+            if self.stats_cache.as_ref().is_none_or(|c| c.0 != key) {
+                let Some(rows) = self.stats_rows(id) else {
+                    self.stats = None;
+                    return;
+                };
+                self.stats_cache = Some((key, rows));
+            }
+            let Some((_, (title, rows))) = self.stats_cache.clone() else { return };
             let mut open = true;
             egui::Window::new("Statistics").id(egui::Id::unique("stats")).open(&mut open).default_width(620.0).show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -553,6 +566,7 @@ impl App {
             (k, i.modifiers)
         });
         let hover = self.hover;
+        let plain = !m.command && !m.alt;
         for k in keys {
             match k {
                 Key::F1 => self.show_help = !self.show_help,
@@ -561,10 +575,10 @@ impl App {
                 Key::Y if m.command => self.redo(),
                 Key::F5 if !self.netlist.trim().is_empty() => self.start_run(PathBuf::from(self.netlist.trim()), ctx),
                 Key::R if m.command => (0..self.data.len()).for_each(|i| self.reload(i)),
-                Key::F => self.fit(),
+                Key::F if plain => self.fit(),
                 Key::Backspace => self.zoom_back(),
-                Key::N => self.new_strip(),
-                Key::E => self.focus_calc = true,
+                Key::N if plain => self.new_strip(),
+                Key::E if plain => self.focus_calc = true,
                 Key::Escape => {
                     self.box_start = None;
                     self.selected = None;
@@ -591,13 +605,13 @@ impl App {
                     }
                     self.nudge_marker(dx, dy);
                 }
-                Key::D if m.shift => self.clear_markers(),
-                Key::D => {
+                Key::D if plain && m.shift => self.clear_markers(),
+                Key::D if plain => {
                     if let Some(id) = hover.and_then(|h| self.marker_at(h.pos)) {
                         self.delete_marker(id);
                     }
                 }
-                Key::V | Key::H | Key::M => {
+                Key::V | Key::H | Key::M if plain => {
                     let tool = match k {
                         Key::V => Tool::V,
                         Key::H => Tool::H,

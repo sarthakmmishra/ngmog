@@ -20,15 +20,15 @@ impl App {
             }
             MKind::P { trace, member, x } => {
                 let Some((_, _, c)) = self.curve_of(trace, member) else { return };
-                let n = dx.abs() as usize;
-                let x = if dx > 0.0 {
-                    c.x.iter().copied().filter(|&v| v > x * (1.0 + 1e-12) + 1e-300).nth(n.saturating_sub(1)).or(c.x.last().copied())
+                let (n, last) = ((dx.abs() as usize).max(1), c.x.len().saturating_sub(1));
+                let i = if dx > 0.0 {
+                    (c.x.partition_point(|&v| v <= x) + n - 1).min(last) // n samples after x
                 } else if dx < 0.0 {
-                    c.x.iter().rev().copied().filter(|&v| v < x * (1.0 - 1e-12) - 1e-300).nth(n.saturating_sub(1)).or(c.x.first().copied())
+                    c.x.partition_point(|&v| v < x).saturating_sub(n) // n samples before x
                 } else {
-                    Some(x)
+                    return;
                 };
-                let Some(x) = x else { return };
+                let Some(&x) = c.x.get(i) else { return };
                 MKind::P { trace, member, x }
             }
         };
@@ -92,8 +92,10 @@ impl App {
                     if let Some((s, _, c)) = self.curve_of(trace, member)
                         && let Some(xv) = self.xview(s)
                     {
-                        let q = pos2(xv.to_px(x, rects[s]), yvs[s].to_px(c.y_at(x), rects[s]));
-                        consider(m.id, q.distance(p) - 2.0);
+                        if let (Some(r), Some(yv)) = (rects.get(s), yvs.get(s)) {
+                            let q = pos2(xv.to_px(x, *r), yv.to_px(c.y_at(x), *r));
+                            consider(m.id, q.distance(p) - 2.0);
+                        }
                     }
                 }
             }
@@ -110,7 +112,7 @@ impl App {
                     let unit = x_unit(dom);
                     let ts = (0..self.strips.len()).filter(|&s| self.dom(s) == *dom).flat_map(|s| &self.strips[s].traces);
                     for t in ts {
-                        for c in &t.curves {
+                        for (_, c) in t.curves.iter().enumerate().filter(|(m, _)| !t.hidden.contains(m)) {
                             rows.push((m.id, [m.name.clone(), trace_label(t, c), eng(x, unit), eng(c.y_at(x), &t.unit)]));
                         }
                     }
@@ -118,7 +120,7 @@ impl App {
                 MKind::H { strip, y } => {
                     let unit = x_unit(&self.dom(strip));
                     for t in self.strips.get(strip).map_or(&[][..], |s| &s.traces[..]) {
-                        for c in &t.curves {
+                        for (_, c) in t.curves.iter().enumerate().filter(|(m, _)| !t.hidden.contains(m)) {
                             for xc in crate::meas::crossings(&c.x, &c.y, y, crate::meas::Edge::Either) {
                                 rows.push((m.id, [m.name.clone(), trace_label(t, c), eng(xc, unit), eng(y, &t.unit)]));
                             }
@@ -138,7 +140,6 @@ impl App {
         rows
     }
 
-    /// (dx text, dy/slope text) between point markers A and B.
     /// Where a marker sits: (x, y, x domain, y unit, strip). V has no y, H no x.
     pub(super) fn marker_pos(&self, id: u64) -> Option<(Option<f64>, Option<f64>, String, String, usize)> {
         let m = self.markers.iter().find(|m| m.id == id)?;
@@ -163,8 +164,9 @@ impl App {
         let unit = x_unit(&a.2);
         let same_dom = a.2 == b.2;
         let dx = a.0.zip(b.0).filter(|_| same_dom).map(|(xa, xb)| (xa, xb, xb - xa));
-        let yu = if a.3 == b.3 { a.3.as_str() } else { "" };
-        let dy = a.1.zip(b.1).map(|(ya, yb)| yb - ya);
+        // Δy only between the same quantity (not volts minus amps).
+        let yu = a.3.as_str();
+        let dy = a.1.zip(b.1).filter(|_| a.3 == b.3).map(|(ya, yb)| yb - ya);
         let xt = match dx {
             Some((_, _, d)) if unit == "s" => format!("Δx={}  1/Δx={}", eng(d, unit), eng(1.0 / d, "Hz")),
             Some((_, _, d)) => format!("Δx={}", eng(d, unit)),
@@ -379,7 +381,7 @@ impl App {
 
     pub(super) fn draw_markers(&self, painter: &egui::Painter, rects: &[Rect], yvs: &[YView], xvs: &[XView], doms: &[String]) {
         let mk = self.th().marker;
-        let ab = if self.cfg.light { Color32::from_rgb(190, 120, 0) } else { Color32::from_rgb(255, 230, 90) };
+        let diff_col = if self.cfg.light { Color32::from_rgb(190, 120, 0) } else { Color32::from_rgb(255, 230, 90) };
         for m in &self.markers {
             let own = m.color.map(|[r, g, b]| Color32::from_rgb(r, g, b));
             let mk = own.unwrap_or(mk);
@@ -454,9 +456,16 @@ impl App {
                         plot::dashed_h(painter, py, *r, mk);
                     }
                     plot::text_bg(painter, pos2(r.right() - 3.0, py - 3.0), Align2::RIGHT_BOTTOM, &format!("{} {}", m.name, eng(y, &self.strip_unit(strip))), mk);
+                    let (x0, x1) = (xvs[strip].x0, xvs[strip].x1);
                     for t in &self.strips[strip].traces {
-                        for c in &t.curves {
-                            for xc in crate::meas::crossings(&c.x, &c.y, y, crate::meas::Edge::Either).into_iter().take(12) {
+                        for (_, c) in t.curves.iter().enumerate().filter(|(m, _)| !t.hidden.contains(m)) {
+                            // Only the visible part of the curve: a clock has thousands of crossings.
+                            let (a, b) = if c.sorted {
+                                (c.x.partition_point(|&v| v < x0).saturating_sub(1), (c.x.partition_point(|&v| v <= x1) + 1).min(c.x.len().min(c.y.len())))
+                            } else {
+                                (0, c.x.len().min(c.y.len()))
+                            };
+                            for xc in crate::meas::crossings(&c.x[a..b], &c.y[a..b], y, crate::meas::Edge::Either).into_iter().take(12) {
                                 let px = xvs[strip].to_px(xc, *r);
                                 if !r.x_range().contains(px) {
                                     continue;
@@ -485,7 +494,7 @@ impl App {
         }
         if let (Some((name, dx, dy)), Some(r0)) = (self.delta_text(), rects.first()) {
             let txt = [dx, dy].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n");
-            plot::text_bg(painter, pos2(r0.right() - 4.0, r0.bottom() - 4.0), Align2::RIGHT_BOTTOM, &format!("{name}\n{txt}"), ab);
+            plot::text_bg(painter, pos2(r0.right() - 4.0, r0.bottom() - 4.0), Align2::RIGHT_BOTTOM, &format!("{name}\n{txt}"), diff_col);
         }
     }
 }

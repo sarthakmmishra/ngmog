@@ -54,11 +54,15 @@ impl App {
 
     pub(super) fn close_page(&mut self, i: usize) {
         if self.pages.len() == 1 {
-            self.checkpoint();
-            self.strips = vec![Strip::default()];
-            self.markers.clear();
-            self.delta = None;
-            self.cur_strip = 0;
+            self.clear_page();
+            return;
+        }
+        if i != self.page {
+            // A tab in the background: the active one, and its undo history, stay.
+            self.pages.remove(i);
+            if self.page > i {
+                self.page -= 1;
+            }
             return;
         }
         self.stash_page();

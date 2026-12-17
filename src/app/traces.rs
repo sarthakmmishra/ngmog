@@ -14,6 +14,7 @@ impl App {
         p.map(|p| units::unit_of(src, p, &self.defs)).unwrap_or_default()
     }
 
+    /// A strip of logic lanes: every trace is digital() or bus().
     pub(super) fn strip_digital(&self, s: usize) -> bool {
         self.strips.get(s).is_some_and(|s| !s.traces.is_empty() && s.traces.iter().all(|t| matches!(t.style, Style::Digital | Style::Bus)))
     }
@@ -158,7 +159,11 @@ impl App {
     }
 
     pub(super) fn remove_empty_strips(&mut self) {
+        if self.strips.iter().all(|s| !s.traces.is_empty()) {
+            return;
+        }
         self.checkpoint();
+        self.zoom_hist.clear(); // it holds Y ranges by strip position
         let mut idx = 0;
         let mut map = vec![];
         self.strips.retain(|s| {
@@ -243,7 +248,21 @@ impl App {
         self.focus_calc = true;
     }
 
+    /// Empty the active tab: "Clear all traces", or closing the only tab.
+    pub(super) fn clear_page(&mut self) {
+        self.checkpoint();
+        self.strips = vec![Strip::default()];
+        self.cur_strip = 0;
+        self.markers.clear();
+        self.delta = None;
+        self.xv.clear();
+        self.zoom_hist.clear();
+        self.selected = None;
+        self.stats = None;
+    }
+
     pub(super) fn new_strip(&mut self) {
+        self.checkpoint();
         self.strips.push(Strip::default());
         self.cur_strip = self.strips.len() - 1;
     }

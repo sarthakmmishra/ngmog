@@ -94,11 +94,7 @@ impl App {
                         ui.close();
                     }
                     if ui.button("Clear all traces").clicked() {
-                        self.checkpoint();
-                        self.strips = vec![Strip::default()];
-                        self.cur_strip = 0;
-                        self.markers.clear();
-                        self.delta = None;
+                        self.clear_page();
                         ui.close();
                     }
                     if ui.button("Clear markers").clicked() {

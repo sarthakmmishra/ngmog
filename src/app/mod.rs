@@ -138,6 +138,9 @@ struct Page {
     delta: Option<(u64, u64)>,
 }
 
+/// What the statistics rows depend on: trace, x view, hidden runs, and the data arrays.
+type StatsKey = (u64, f64, f64, Vec<usize>, Vec<usize>);
+
 /// One undo step of the active tab: its strips, markers and marker difference.
 type Snap = (Vec<Strip>, Vec<Marker>, Option<(u64, u64)>);
 
@@ -278,7 +281,11 @@ pub struct App {
     member_hits: Vec<(Rect, u64, usize)>,
     /// Trace whose statistics window is open.
     stats: Option<u64>,
+    /// Last statistics rows and what they were computed for (trace, view, shown runs, data).
+    stats_cache: Option<(StatsKey, (String, Vec<[String; 7]>))>,
     cfg: Settings,
+    /// What is on disk; `cfg` is written when it differs and no button is held.
+    cfg_saved: Settings,
     show_settings: bool,
     /// Marker picked by a click: highlighted, edited in its window, moved by arrow keys.
     sel_marker: Option<u64>,
@@ -414,7 +421,9 @@ impl App {
             run_opened_drawer: false,
             member_hits: vec![],
             stats: None,
+            stats_cache: None,
             cfg: Settings::load(),
+            cfg_saved: Settings::load(),
             show_settings: false,
             sel_marker: None,
             delta: None,
@@ -433,6 +442,7 @@ impl App {
         };
         let ctx = cc.egui_ctx.clone();
         let mut run_now = None;
+        let mut raws = vec![];
         for a in args {
             if let Some(port) = a.strip_prefix("--listen") {
                 app.listen(port.trim_start_matches('=').parse().unwrap_or(2020));
@@ -443,13 +453,10 @@ impl App {
                 app.netlist = a;
                 run_now = Some(p);
             } else {
-                app.open(&p);
+                raws.push(p);
             }
         }
-        if let Some(first) = app.data.first().map(|d| d.path.clone()) {
-            app.load_session(&first);
-            app.auto_plot();
-        }
+        app.open_many(&raws);
         if let Some(p) = run_now {
             app.start_run(p, &ctx);
         }
@@ -460,7 +467,11 @@ impl App {
     /// (of the first trace), --svg=path.
     pub fn shot_option(&mut self, o: &str) {
         match o {
-            "--light" => self.cfg.light = true,
+            "--light" => {
+                // For this window only: not written to the user's settings.
+                self.cfg.light = true;
+                self.cfg_saved.light = true;
+            }
             "--measures" => (self.drawer, self.tab) = (true, Tab::Measures),
             "--settings" => self.show_settings = true,
             "--marker" => self.sel_marker = self.markers.first().map(|m| m.id),
@@ -540,7 +551,7 @@ const KEYS: &[(&str, &str)] = &[
     ("right-click in plot", "markers here, zoom out / back, fit; on a trace or legend: statistics, FFT, SNR/SINAD/SFDR/ENOB, runs shown, compare with another file, remove"),
     ("ctrl-click legend", "statistics of that trace over the visible range (avg, rms, min, max, pp, integral)"),
     ("click a run in the legend", "hide / show that run of a sweep"),
-    ("ctrl-Z  /  ctrl-shift-Z", "undo / redo: traces, strips, markers, runs shown, differences"),
+    ("ctrl-Z  /  ctrl-shift-Z, ctrl-Y", "undo / redo: traces, strips, markers, runs shown, differences"),
     ("Backspace", "zoom back"),
     ("F", "fit all"),
     ("V", "vertical marker at pointer (reads every trace)"),
@@ -573,12 +584,24 @@ impl eframe::App for App {
         if (ctx.zoom_factor() - self.cfg.scale).abs() > 1e-3 {
             if self.scale_applied {
                 self.cfg.scale = ctx.zoom_factor();
-                let _ = self.cfg.save();
             } else {
                 ctx.set_zoom_factor(self.cfg.scale);
             }
         }
         self.scale_applied = true;
+        if self.cfg != self.cfg_saved && !ctx.input(|i| i.pointer.any_down()) {
+            match self.cfg.save() {
+                Ok(()) => self.cfg_saved = self.cfg.clone(),
+                Err(e) => {
+                    self.status = format!("Settings not saved: {e:#}");
+                    self.cfg_saved = self.cfg.clone(); // don't retry every frame
+                }
+            }
+        }
+        // Drop references to markers that are gone (deleted, their trace removed, undone).
+        let alive = |id: u64| self.markers.iter().any(|m| m.id == id);
+        self.delta = self.delta.filter(|&(a, b)| alive(a) && alive(b));
+        self.sel_marker = self.sel_marker.filter(|&id| alive(id));
         self.poll();
         if self.run_rx.is_some() || !self.pending_reload.is_empty() || !self.loading.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(200));
@@ -627,8 +650,6 @@ impl eframe::App for App {
     }
 }
 
-impl App {
-}
 
 /// Hierarchical signal tree: `v(x1.x2.out)` sits under x1 ▸ x2.
 #[derive(Default)]

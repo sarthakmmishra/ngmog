@@ -3,8 +3,15 @@
 use super::*;
 
 impl App {
+    /// Structure only: curves are evaluated again on restore, so snapshots don't keep
+    /// the arrays of old runs alive.
     pub(super) fn snap(&self) -> Snap {
-        (self.strips.clone(), self.markers.clone(), self.delta)
+        let mut strips = self.strips.clone();
+        for t in strips.iter_mut().flat_map(|s| &mut s.traces) {
+            t.curves = vec![];
+            t.ghost = vec![];
+        }
+        (strips, self.markers.clone(), self.delta)
     }
 
     pub(super) fn push_undo(&mut self, s: Snap) {
@@ -70,6 +77,7 @@ impl App {
         self.markers = markers;
         self.delta = delta;
         self.cur_strip = self.cur_strip.min(self.strips.len() - 1);
+        self.zoom_hist.clear(); // it holds Y ranges by strip position
         if self.selected.is_some_and(|id| self.find_trace(id).is_none()) {
             self.selected = None;
         }

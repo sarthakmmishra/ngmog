@@ -3,7 +3,6 @@
 use super::*;
 
 impl App {
-    /// A strip of logic lanes: every trace is digital() or bus().
     pub(super) fn th(&self) -> &'static Theme {
         if self.cfg.light { &LIGHT } else { &DARK }
     }

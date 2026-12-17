@@ -393,7 +393,7 @@ impl App {
         let mut tool = None;
         let mut act = 0u8;
         let mut tact = None;
-        resp.context_menu(|ui| {
+        let shown = resp.context_menu(|ui| {
             for (t, glyph, label) in [
                 (Tool::V, icon::LINE_VERTICAL, "Vertical marker here"),
                 (Tool::H, icon::LINE_SEGMENT, "Horizontal marker here"),
@@ -497,11 +497,14 @@ impl App {
                 act = 5;
                 ui.close();
             }
-            if self.strips[h.strip].y_manual.is_some() && ui.button(format!("{}  Auto Y for this strip", icon::ARROWS_OUT_LINE_VERTICAL)).clicked() {
+            if self.strips.get(h.strip).is_some_and(|s| s.y_manual.is_some()) && ui.button(format!("{}  Auto Y for this strip", icon::ARROWS_OUT_LINE_VERTICAL)).clicked() {
                 act = 6;
                 ui.close();
             }
         });
+        if shown.is_none() {
+            self.menu_at = None;
+        }
         if runs_changed {
             self.push_undo(pre);
         }
@@ -530,7 +533,9 @@ impl App {
             5 => self.fit(),
             6 => {
                 self.push_zoom(false);
-                self.strips[h.strip].y_manual = None;
+                if let Some(s) = self.strips.get_mut(h.strip) {
+                    s.y_manual = None;
+                }
             }
             _ => {}
         }
