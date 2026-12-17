@@ -88,7 +88,8 @@ impl App {
             return;
         }
         let id = p.id.clone();
-        let exprs: Vec<String> = p.vars[1..].iter().map(|v| if p.complex { format!("db20({})", quote(&v.name)) } else { quote(&v.name) }).collect();
+        let exprs: Vec<String> =
+            p.vars[1..].iter().map(|v| if p.complex { format!("db20({})", quote(&v.name)) } else { quote(&v.name) }).collect();
         self.sel = (0, pi);
         for e in exprs {
             self.add_trace(&e, 0, &id, PlotMode::Here);
@@ -140,7 +141,11 @@ impl App {
 
     /// Sweep domain of a strip: the x variable of its first trace.
     pub(super) fn dom(&self, s: usize) -> String {
-        self.strips.get(s).and_then(|s| s.traces.iter().find(|t| !t.xname.is_empty())).map(|t| t.xname.to_ascii_lowercase()).unwrap_or_default()
+        self.strips
+            .get(s)
+            .and_then(|s| s.traces.iter().find(|t| !t.xname.is_empty()))
+            .map(|t| t.xname.to_ascii_lowercase())
+            .unwrap_or_default()
     }
 
     pub(super) fn find_trace(&self, id: u64) -> Option<(usize, &Trace)> {
@@ -300,7 +305,8 @@ impl App {
             .filter(|(m, _)| !t.hidden.contains(m))
             .map(|(_, c)| {
                 let (x, y) = visible(c, xv.x0, xv.x1);
-                let (lo, hi) = y.iter().filter(|v| v.is_finite()).fold((f64::INFINITY, f64::NEG_INFINITY), |a, &v| (a.0.min(v), a.1.max(v)));
+                let (lo, hi) =
+                    y.iter().filter(|v| v.is_finite()).fold((f64::INFINITY, f64::NEG_INFINITY), |a, &v| (a.0.min(v), a.1.max(v)));
                 let ok = x.len() > 1;
                 let e = |v: f64, u: &str| if ok && v.is_finite() { eng(v, u) } else { "-".into() };
                 [

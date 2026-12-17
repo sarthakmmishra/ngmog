@@ -103,7 +103,13 @@ pub fn deriv(x: &[f64], y: &[f64]) -> Vec<f64> {
     for i in 1..n - 1 {
         let (h1, h2) = (x[i] - x[i - 1], x[i + 1] - x[i]);
         if h1 <= 0.0 || h2 <= 0.0 {
-            d[i] = if h2 > 0.0 { (y[i + 1] - y[i]) / h2 } else if h1 > 0.0 { (y[i] - y[i - 1]) / h1 } else { 0.0 };
+            d[i] = if h2 > 0.0 {
+                (y[i + 1] - y[i]) / h2
+            } else if h1 > 0.0 {
+                (y[i] - y[i - 1]) / h1
+            } else {
+                0.0
+            };
             continue;
         }
         d[i] = (h1 * h1 * y[i + 1] - h2 * h2 * y[i - 1] + (h2 * h2 - h1 * h1) * y[i]) / (h1 * h2 * (h1 + h2));

@@ -179,8 +179,7 @@ pub fn build_plots(raws: Vec<RawPlot>) -> Vec<PlotData> {
             *n += 1;
             let id = format!("{prefix}{n}");
             let complex = first.cols.iter().any(|c| matches!(c, Column::Complex(_)));
-            let (plotname, title, vars, log_x) =
-                (first.plotname.clone(), first.title.clone(), first.vars.clone(), first.log_x);
+            let (plotname, title, vars, log_x) = (first.plotname.clone(), first.title.clone(), first.vars.clone(), first.log_x);
             let runs: Vec<Vec<Y>> = g.into_iter().map(|r| r.cols.into_iter().map(to_y).collect()).collect();
             // foreach/alter runs: name each by a vector that is constant per run
             // (e.g. v(vdd)=1.8), else by its number.

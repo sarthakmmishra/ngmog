@@ -31,11 +31,8 @@ impl App {
     /// The whole x range of the curves in this domain: what "fit" shows and the
     /// limit for zoom and pan.
     pub(super) fn x_extent(&self, dom: &str) -> Option<XView> {
-        let curves: Vec<&Curve> = (0..self.strips.len())
-            .filter(|&s| self.dom(s) == dom)
-            .flat_map(|s| &self.strips[s].traces)
-            .flat_map(|t| &t.curves)
-            .collect();
+        let curves: Vec<&Curve> =
+            (0..self.strips.len()).filter(|&s| self.dom(s) == dom).flat_map(|s| &self.strips[s].traces).flat_map(|t| &t.curves).collect();
         let log = curves.first().is_some_and(|c| c.log_x);
         let (a, b) = curves.iter().filter_map(|c| c.x_range()).reduce(|(a, b), (c, d)| (a.min(c), b.max(d)))?;
         let (a, b) = if a == b { (a - 0.5_f64.max(a.abs() * 0.1), b + 0.5_f64.max(b.abs() * 0.1)) } else { (a, b) };

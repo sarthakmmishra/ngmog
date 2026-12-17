@@ -9,7 +9,10 @@ impl App {
         let Some(i) = self.sel_marker.and_then(|id| self.markers.iter().position(|m| m.id == id)) else { return };
         let new = match self.markers[i].kind.clone() {
             MKind::V { x, dom } => {
-                let Some((s, r)) = (0..self.strips.len()).find(|&s| self.dom(s) == dom).and_then(|s| Some((s, *self.plot_rects.get(s)?))) else { return };
+                let Some((s, r)) = (0..self.strips.len()).find(|&s| self.dom(s) == dom).and_then(|s| Some((s, *self.plot_rects.get(s)?)))
+                else {
+                    return;
+                };
                 let Some(xv) = self.xview(s) else { return };
                 MKind::V { x: xv.from_px(xv.to_px(x, r) + dx, r), dom }
             }
@@ -74,7 +77,8 @@ impl App {
             match m.kind {
                 MKind::V { x, ref dom } => {
                     for (s, r) in rects.iter().enumerate() {
-                        if self.dom(s) == *dom && r.y_range().contains(p.y)
+                        if self.dom(s) == *dom
+                            && r.y_range().contains(p.y)
                             && let Some(xv) = self.xview(s)
                         {
                             consider(m.id, (xv.to_px(x, *r) - p.x).abs());
@@ -91,11 +95,10 @@ impl App {
                 MKind::P { trace, member, x } => {
                     if let Some((s, _, c)) = self.curve_of(trace, member)
                         && let Some(xv) = self.xview(s)
+                        && let (Some(r), Some(yv)) = (rects.get(s), yvs.get(s))
                     {
-                        if let (Some(r), Some(yv)) = (rects.get(s), yvs.get(s)) {
-                            let q = pos2(xv.to_px(x, *r), yv.to_px(c.y_at(x), *r));
-                            consider(m.id, q.distance(p) - 2.0);
-                        }
+                        let q = pos2(xv.to_px(x, *r), yv.to_px(c.y_at(x), *r));
+                        consider(m.id, q.distance(p) - 2.0);
                     }
                 }
             }
@@ -228,7 +231,11 @@ impl App {
         let pre = self.snap();
         let mut edited = false;
         let m = &mut self.markers[i];
-        let mut w = egui::Window::new(format!("Marker {}", m.name)).id(egui::Id::unique("marker_edit")).open(&mut open).resizable(false).collapsible(false);
+        let mut w = egui::Window::new(format!("Marker {}", m.name))
+            .id(egui::Id::unique("marker_edit"))
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false);
         if let Some(p) = pos {
             w = w.default_pos(p);
         }
@@ -243,16 +250,17 @@ impl App {
                     MKind::H { y, .. } => y,
                 };
                 let u = unit.clone();
-                let r = ui.add(
-                    egui::DragValue::new(v)
-                        .speed((span.abs() / 400.0).max(f64::MIN_POSITIVE))
-                        .custom_formatter(move |v, _| eng(v, &u))
-                        .custom_parser(|t| {
-                            let t = t.trim().trim_end_matches(unit.as_str()).trim().replace('µ', "u");
-                            parse_number(&t)
-                        }),
-                )
-                .on_hover_text("Drag, or click and type a value such as 1.5u");
+                let r = ui
+                    .add(
+                        egui::DragValue::new(v)
+                            .speed((span.abs() / 400.0).max(f64::MIN_POSITIVE))
+                            .custom_formatter(move |v, _| eng(v, &u))
+                            .custom_parser(|t| {
+                                let t = t.trim().trim_end_matches(unit.as_str()).trim().replace('µ', "u");
+                                parse_number(&t)
+                            }),
+                    )
+                    .on_hover_text("Drag, or click and type a value such as 1.5u");
                 edited |= r.drag_started() || r.gained_focus();
                 ui.end_row();
                 if !info.is_empty() {
@@ -414,7 +422,13 @@ impl App {
                             plot::dashed_v(painter, px, *r, mk);
                         }
                         if first {
-                            plot::text_bg(painter, pos2(px + 3.0, r.top() + 2.0), Align2::LEFT_TOP, &format!("{} {}", m.name, eng(x, x_unit(dom))), mk);
+                            plot::text_bg(
+                                painter,
+                                pos2(px + 3.0, r.top() + 2.0),
+                                Align2::LEFT_TOP,
+                                &format!("{} {}", m.name, eng(x, x_unit(dom))),
+                                mk,
+                            );
                             first = false;
                         }
                         if self.strip_digital(s) {
@@ -455,13 +469,22 @@ impl App {
                     } else {
                         plot::dashed_h(painter, py, *r, mk);
                     }
-                    plot::text_bg(painter, pos2(r.right() - 3.0, py - 3.0), Align2::RIGHT_BOTTOM, &format!("{} {}", m.name, eng(y, &self.strip_unit(strip))), mk);
+                    plot::text_bg(
+                        painter,
+                        pos2(r.right() - 3.0, py - 3.0),
+                        Align2::RIGHT_BOTTOM,
+                        &format!("{} {}", m.name, eng(y, &self.strip_unit(strip))),
+                        mk,
+                    );
                     let (x0, x1) = (xvs[strip].x0, xvs[strip].x1);
                     for t in &self.strips[strip].traces {
                         for (_, c) in t.curves.iter().enumerate().filter(|(m, _)| !t.hidden.contains(m)) {
                             // Only the visible part of the curve: a clock has thousands of crossings.
                             let (a, b) = if c.sorted {
-                                (c.x.partition_point(|&v| v < x0).saturating_sub(1), (c.x.partition_point(|&v| v <= x1) + 1).min(c.x.len().min(c.y.len())))
+                                (
+                                    c.x.partition_point(|&v| v < x0).saturating_sub(1),
+                                    (c.x.partition_point(|&v| v <= x1) + 1).min(c.x.len().min(c.y.len())),
+                                )
                             } else {
                                 (0, c.x.len().min(c.y.len()))
                             };

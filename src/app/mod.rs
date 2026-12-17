@@ -6,8 +6,8 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontId, Key, PointerButton, Pos2, Rect, RichText, Sense, Stroke, TextEdit,
-    TextStyle, Ui, pos2, vec2,
+    self, Align2, Color32, CornerRadius, FontId, Key, PointerButton, Pos2, Rect, RichText, Sense, Stroke, TextEdit, TextStyle, Ui, pos2,
+    vec2,
 };
 use notify::Watcher;
 use serde::{Deserialize, Serialize};
@@ -19,8 +19,8 @@ use crate::fmt::eng;
 use crate::meas;
 use crate::measures::{self, Measure, Outcome};
 use crate::plot::{self, Curve, PALETTE, XView, YView};
-use egui_phosphor::regular as icon;
 use crate::run::{self, RunMsg};
+use egui_phosphor::regular as icon;
 
 mod files;
 mod markers;
@@ -484,7 +484,6 @@ impl App {
             _ => {}
         }
     }
-
 }
 
 /// One number per run of a sweep: can be plotted against the sweep or as a histogram.
@@ -548,7 +547,10 @@ const KEYS: &[(&str, &str)] = &[
     ("shift-wheel / wheel on Y labels", "zoom Y of that strip"),
     ("left- or middle-drag", "pan (Y too once the strip's Y is zoomed)"),
     ("right-drag", "box zoom"),
-    ("right-click in plot", "markers here, zoom out / back, fit; on a trace or legend: statistics, FFT, SNR/SINAD/SFDR/ENOB, runs shown, compare with another file, remove"),
+    (
+        "right-click in plot",
+        "markers here, zoom out / back, fit; on a trace or legend: statistics, FFT, SNR/SINAD/SFDR/ENOB, runs shown, compare with another file, remove",
+    ),
     ("ctrl-click legend", "statistics of that trace over the visible range (avg, rms, min, max, pp, integral)"),
     ("click a run in the legend", "hide / show that run of a sweep"),
     ("ctrl-Z  /  ctrl-shift-Z, ctrl-Y", "undo / redo: traces, strips, markers, runs shown, differences"),
@@ -650,7 +652,6 @@ impl eframe::App for App {
     }
 }
 
-
 /// Hierarchical signal tree: `v(x1.x2.out)` sits under x1 ▸ x2.
 #[derive(Default)]
 struct Node {
@@ -696,6 +697,8 @@ impl Node {
     }
 }
 
+const TOOL: egui::Vec2 = egui::vec2(32.0, 28.0);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -709,13 +712,11 @@ mod tests {
         assert_eq!((s.strips.len(), s.markers.len(), s.trace_files[0][0]), (1, 1, 0));
         // New sessions keep pages and per-trace files, and drop the legacy fields.
         let page = Page { name: "P".into(), strips: s.strips.clone(), markers: s.markers.clone(), ..Default::default() };
-        let new = Session { files: s.files, pages: vec![page], page: 0, defs: vec![], netlist: String::new(), next_id: 3, ..Default::default() };
+        let new =
+            Session { files: s.files, pages: vec![page], page: 0, defs: vec![], netlist: String::new(), next_id: 3, ..Default::default() };
         let text = serde_json::to_string(&new).unwrap();
         assert!(!text.contains("trace_files") && text.contains("\"file\":0"));
         let back: Session = serde_json::from_str(&text).unwrap();
         assert_eq!((back.pages.len(), back.pages[0].strips[0].traces[0].file, back.pages[0].markers.len()), (1, 0, 1));
     }
 }
-
-const TOOL: egui::Vec2 = egui::vec2(32.0, 28.0);
-

@@ -11,7 +11,10 @@ use std::time::SystemTime;
 pub enum RunMsg {
     Line(String),
     /// Finished; raw files written (or rewritten) by this run.
-    Done { ok: bool, raws: Vec<PathBuf> },
+    Done {
+        ok: bool,
+        raws: Vec<PathBuf>,
+    },
 }
 
 /// Netlists with a `.control` block decide their own output (`write`), and

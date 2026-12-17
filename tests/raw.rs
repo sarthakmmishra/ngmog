@@ -90,7 +90,9 @@ fn extra_points_beyond_header_count() {
 #[test]
 fn hostile_headers_do_not_crash() {
     let ascii = |points: &str| {
-        format!("Title: t\nDate: d\nPlotname: Transient Analysis\nFlags: real\nNo. Variables: 2\nNo. Points: {points}\nVariables:\n\t0\ttime\ttime\n\t1\tv(out)\tvoltage\nValues:\n0\t0\n\t1\n")
+        format!(
+            "Title: t\nDate: d\nPlotname: Transient Analysis\nFlags: real\nNo. Variables: 2\nNo. Points: {points}\nVariables:\n\t0\ttime\ttime\n\t1\tv(out)\tvoltage\nValues:\n0\t0\n\t1\n"
+        )
     };
     for n in ["1000000000000", "18446744073709551615"] {
         let p = ngmog::raw::parse(ascii(n).as_bytes()).unwrap();

@@ -64,8 +64,8 @@ fn unit(e: &Expr, p: &PlotData, defs: &HashMap<String, String>, depth: usize) ->
                 "yield" => "%".into(),
                 "eyewidth" | "jitter" => xu.into(),
                 "xy" | "infile" => args.get(1).map(u).unwrap_or_default(),
-                "abs" | "mag" | "real" | "imag" | "conj" | "clip" | "shift" | "sample" | "value" | "ymax" | "ymin" | "pp"
-                | "avg" | "rms" | "min" | "max" | "fft" | "eye" | "eyeheight" | "maxdev" | "sweep" | "mean" | "stddev" => a0,
+                "abs" | "mag" | "real" | "imag" | "conj" | "clip" | "shift" | "sample" | "value" | "ymax" | "ymin" | "pp" | "avg"
+                | "rms" | "min" | "max" | "fft" | "eye" | "eyeheight" | "maxdev" | "sweep" | "mean" | "stddev" => a0,
                 _ => String::new(),
             }
         }

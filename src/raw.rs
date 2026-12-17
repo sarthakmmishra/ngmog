@@ -100,12 +100,7 @@ fn line_at(bytes: &[u8], pos: usize) -> (&str, usize) {
 }
 
 /// Returns the plot, whether the data ran out (truncated file), and the offset after it.
-fn parse_one(
-    bytes: &[u8],
-    mut pos: usize,
-    title: &mut String,
-    date: &mut String,
-) -> Result<((RawPlot, bool), usize)> {
+fn parse_one(bytes: &[u8], mut pos: usize, title: &mut String, date: &mut String) -> Result<((RawPlot, bool), usize)> {
     let mut plotname = String::new();
     let mut complex = false;
     let mut n_vars = 0usize;
@@ -179,7 +174,7 @@ fn parse_one(
         // `.options interp`): whole trailing points that are not another plot's
         // header belong to this plot.
         let rest = &bytes[pos + np * stride..];
-        if !truncated && !rest.is_empty() && rest.len() % stride == 0 && !looks_like_header(rest) {
+        if !truncated && !rest.is_empty() && rest.len().is_multiple_of(stride) && !looks_like_header(rest) {
             np = avail;
         }
         let f = |i: usize| f64::from_le_bytes(bytes[pos + i * 8..pos + i * 8 + 8].try_into().unwrap());
@@ -187,11 +182,12 @@ fn parse_one(
             .map(|v| {
                 if complex {
                     Column::Complex(
-                        (0..np).map(|p| {
-                            let i = (p * n_vars + v) * 2;
-                            Complex64::new(f(i), f(i + 1))
-                        })
-                        .collect(),
+                        (0..np)
+                            .map(|p| {
+                                let i = (p * n_vars + v) * 2;
+                                Complex64::new(f(i), f(i + 1))
+                            })
+                            .collect(),
                     )
                 } else {
                     Column::Real((0..np).map(|p| f(p * n_vars + v)).collect())
@@ -224,7 +220,7 @@ fn parse_one(
             }
             pos = next;
             let mut f = t.split_whitespace();
-            if tokens_read % n_vars == 0 && line.starts_with(|c: char| c == ' ' || c.is_ascii_digit()) {
+            if tokens_read.is_multiple_of(n_vars) && line.starts_with(|c: char| c == ' ' || c.is_ascii_digit()) {
                 f.next(); // point index
             }
             for tok in f {

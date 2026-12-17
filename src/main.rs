@@ -38,8 +38,7 @@ fn ngmog_gui(args: Vec<String>) -> Result<()> {
         viewport: eframe::egui::ViewportBuilder::default().with_inner_size([1400.0, 900.0]).with_title("ngmog"),
         ..Default::default()
     };
-    eframe::run_native("ngmog", opts, Box::new(|cc| Ok(Box::new(ngmog::app::App::new(cc, args)))))
-        .map_err(|e| anyhow::anyhow!("{e}"))
+    eframe::run_native("ngmog", opts, Box::new(|cc| Ok(Box::new(ngmog::app::App::new(cc, args))))).map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 fn info(args: &[String]) -> Result<()> {

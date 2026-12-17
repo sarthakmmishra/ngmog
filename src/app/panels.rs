@@ -5,7 +5,11 @@ use super::*;
 impl App {
     pub(super) fn browser(&mut self, ui: &mut Ui) {
         ui.add_space(2.0);
-        ui.add(TextEdit::singleline(&mut self.filter).hint_text(format!("{}  filter signals", icon::MAGNIFYING_GLASS)).desired_width(f32::INFINITY));
+        ui.add(
+            TextEdit::singleline(&mut self.filter)
+                .hint_text(format!("{}  filter signals", icon::MAGNIFYING_GLASS))
+                .desired_width(f32::INFINITY),
+        );
         ui.spacing_mut().item_spacing.y = 1.0;
         ui.spacing_mut().indent = 12.0;
         let mut action: Option<(String, usize, String, PlotMode)> = None;
@@ -48,10 +52,9 @@ impl App {
                 });
             }
             for (fi, d) in self.data.iter().enumerate() {
-                let h = egui::CollapsingHeader::new(RichText::new(d.file_name()).strong())
-                    .id_salt(("file", fi))
-                    .default_open(true)
-                    .show(ui, |ui| {
+                let h = egui::CollapsingHeader::new(RichText::new(d.file_name()).strong()).id_salt(("file", fi)).default_open(true).show(
+                    ui,
+                    |ui| {
                         let nplots = d.plots.len();
                         for (pi, p) in d.plots.iter().enumerate() {
                             let title = format!(
@@ -61,7 +64,8 @@ impl App {
                                 if p.members.len() > 1 { format!(" ({} runs)", p.members.len()) } else { String::new() }
                             );
                             let is_sel = self.sel == (fi, pi);
-                            let title = if is_sel { RichText::new(title).color(Color32::from_rgb(140, 190, 255)) } else { RichText::new(title) };
+                            let title =
+                                if is_sel { RichText::new(title).color(Color32::from_rgb(140, 190, 255)) } else { RichText::new(title) };
                             egui::CollapsingHeader::new(title)
                                 .id_salt(("plot", fi, pi))
                                 .default_open(pi + 1 == nplots || !filter.is_empty())
@@ -84,7 +88,11 @@ impl App {
                                         } else {
                                             let c = p.members[0].cols[vi].get(0);
                                             let u = units::kind_unit(&p.vars[vi].kind);
-                                            let v = if c.im == 0.0 { eng(c.re, u) } else { format!("{} @ {:.1}°", eng(c.norm(), u), c.arg().to_degrees()) };
+                                            let v = if c.im == 0.0 {
+                                                eng(c.re, u)
+                                            } else {
+                                                format!("{} @ {:.1}°", eng(c.norm(), u), c.arg().to_degrees())
+                                            };
                                             format!("{leaf}   {v}")
                                         };
                                         let r = ui.selectable_label(false, text).on_hover_text(format!("{name} ({})", p.vars[vi].kind));
@@ -109,7 +117,11 @@ impl App {
                                                     ("imaginary", format!("imag({q})")),
                                                 ]
                                             } else {
-                                                &[("plot", q.clone()), ("derivative", format!("deriv({q})")), ("integral", format!("integ({q})"))]
+                                                &[
+                                                    ("plot", q.clone()),
+                                                    ("derivative", format!("deriv({q})")),
+                                                    ("integral", format!("integ({q})")),
+                                                ]
                                             };
                                             for (label, e) in opts {
                                                 if ui.button(*label).clicked() {
@@ -134,7 +146,8 @@ impl App {
                                     });
                                 });
                         }
-                    });
+                    },
+                );
                 h.header_response.context_menu(|ui| {
                     if ui.button("Reload").clicked() {
                         reload = Some(fi);
@@ -173,7 +186,12 @@ impl App {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.tab, Tab::Calc, format!("{} Results", icon::FUNCTION));
             let fails = self.failed_measures();
-            let ml = format!("{} Measures ({}{})", icon::CHECK_SQUARE, self.measures.len(), if fails > 0 { format!(", {fails} fail") } else { String::new() });
+            let ml = format!(
+                "{} Measures ({}{})",
+                icon::CHECK_SQUARE,
+                self.measures.len(),
+                if fails > 0 { format!(", {fails} fail") } else { String::new() }
+            );
             ui.selectable_value(&mut self.tab, Tab::Measures, if fails > 0 { RichText::new(ml).color(FAIL) } else { RichText::new(ml) });
             ui.selectable_value(&mut self.tab, Tab::Markers, format!("{} Markers ({})", icon::MAP_PIN, self.markers.len()));
             ui.selectable_value(
@@ -209,7 +227,12 @@ impl App {
         ui.horizontal(|ui| {
             ui.label(RichText::new(icon::CALCULATOR).size(16.0)).on_hover_text("Calculator (E)");
             if self.data.is_empty() {
-                ui.add_enabled(false, TextEdit::singleline(&mut String::new()).hint_text("open a raw file to use the calculator").desired_width(f32::INFINITY));
+                ui.add_enabled(
+                    false,
+                    TextEdit::singleline(&mut String::new())
+                        .hint_text("open a raw file to use the calculator")
+                        .desired_width(f32::INFINITY),
+                );
                 return;
             }
             let d = &self.data[self.sel.0];
@@ -229,7 +252,8 @@ impl App {
                 .response
                 .on_hover_text("Plot the expression's names refer to");
             let last = self.results.last().cloned();
-            let res_w = last.as_ref().map_or(0.0, |(_, r, ..)| (r.chars().count().min(48) as f32 * 7.5 + 20.0).min(ui.available_width() * 0.4));
+            let res_w =
+                last.as_ref().map_or(0.0, |(_, r, ..)| (r.chars().count().min(48) as f32 * 7.5 + 20.0).min(ui.available_width() * 0.4));
             let w = (ui.available_width() - res_w - 70.0).max(120.0);
             let r = ui.add(
                 TextEdit::singleline(&mut self.calc)
@@ -260,10 +284,22 @@ impl App {
         }
         if r.has_focus() || r.lost_focus() {
             let (enter, up, down, esc, m) = ui.input(|i| {
-                (i.key_pressed(Key::Enter), i.key_pressed(Key::ArrowUp), i.key_pressed(Key::ArrowDown), i.key_pressed(Key::Escape), i.modifiers)
+                (
+                    i.key_pressed(Key::Enter),
+                    i.key_pressed(Key::ArrowUp),
+                    i.key_pressed(Key::ArrowDown),
+                    i.key_pressed(Key::Escape),
+                    i.modifiers,
+                )
             });
             if enter {
-                mode = Some(if m.command { PlotMode::EvalOnly } else if m.shift { PlotMode::NewStrip } else { PlotMode::Here });
+                mode = Some(if m.command {
+                    PlotMode::EvalOnly
+                } else if m.shift {
+                    PlotMode::NewStrip
+                } else {
+                    PlotMode::Here
+                });
                 r.request_focus();
             }
             if esc {
@@ -284,7 +320,8 @@ impl App {
             }
         }
         // Completion of the identifier being typed, in a popup above the input.
-        let prefix: String = self.calc.chars().rev().take_while(|c| c.is_alphanumeric() || *c == '_').collect::<Vec<_>>().into_iter().rev().collect();
+        let prefix: String =
+            self.calc.chars().rev().take_while(|c| c.is_alphanumeric() || *c == '_').collect::<Vec<_>>().into_iter().rev().collect();
         if prefix.len() >= 2 && r.has_focus() {
             let pl = prefix.to_ascii_lowercase();
             let p = &self.data[self.sel.0].plots[self.sel.1];
@@ -330,7 +367,10 @@ impl App {
         let mut edit = None;
         let mut act: Option<(u8, String)> = None;
         if self.results.is_empty() {
-            ui.label(RichText::new("Results of the calculator appear here. Scalars (bandwidth, cross, phaseMargin ...) print; waveforms plot.").small());
+            ui.label(
+                RichText::new("Results of the calculator appear here. Scalars (bandwidth, cross, phaseMargin ...) print; waveforms plot.")
+                    .small(),
+            );
         }
         egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
             for (src, res, err, runs) in self.results.iter().rev() {
@@ -348,7 +388,8 @@ impl App {
                     });
                 }
                 let color = if *err { Color32::from_rgb(255, 120, 120) } else { ui.visuals().text_color() };
-                let r = ui.add(egui::Label::new(RichText::new(format!("{src}\n    = {res}")).monospace().color(color)).sense(Sense::click()));
+                let r =
+                    ui.add(egui::Label::new(RichText::new(format!("{src}\n    = {res}")).monospace().color(color)).sense(Sense::click()));
                 let r = r.on_hover_text("click: copy result · right-click: edit expression");
                 if r.clicked() {
                     ui.ctx().copy_text(res.clone());
@@ -384,7 +425,10 @@ impl App {
         ui.horizontal(|ui| {
             let src = self.calc.trim().to_string();
             if ui
-                .add_enabled(!src.is_empty() && !self.data.is_empty(), egui::Button::new(format!("{} Add the calculator expression", icon::PLUS)))
+                .add_enabled(
+                    !src.is_empty() && !self.data.is_empty(),
+                    egui::Button::new(format!("{} Add the calculator expression", icon::PLUS)),
+                )
                 .on_hover_text("Measured in the calculator's file and plot, again after every reload or run")
                 .clicked()
             {
@@ -392,7 +436,12 @@ impl App {
                 self.measures.push(Measure { expr: src, file: self.sel.0, plot, ..Default::default() });
                 self.recheck();
             }
-            ui.label(RichText::new("Limits take SPICE suffixes (1meg, 2.5u); leave empty for none. Saved with the session; `ngmog check` runs them.").small());
+            ui.label(
+                RichText::new(
+                    "Limits take SPICE suffixes (1meg, 2.5u); leave empty for none. Saved with the session; `ngmog check` runs them.",
+                )
+                .small(),
+            );
         });
         let mut changed = false;
         let mut del = None;
@@ -446,11 +495,14 @@ impl App {
         });
         let mut ins = None;
         egui::Window::new("Calculator functions").open(&mut self.show_funcs).default_size([560.0, 480.0]).show(ctx, |ui| {
-            ui.label(RichText::new(
-                "Names: v(out), i(vdd), v(a,b), bare node names, \"odd names\", plot:v(x), \"file.raw:plot:v(x)\".  \
+            ui.label(
+                RichText::new(
+                    "Names: v(out), i(vdd), v(a,b), bare node names, \"odd names\", plot:v(x), \"file.raw:plot:v(x)\".  \
                  Numbers take SPICE suffixes (2.2u, 10meg). Phase is in degrees. On a sweep family every function \
                  applies per run. Define with  name = expr ;  delete with  name = .",
-            ).small());
+                )
+                .small(),
+            );
             ui.separator();
             egui::ScrollArea::vertical().show(ui, |ui| {
                 egui::Grid::new("funcs").striped(true).show(ui, |ui| {
@@ -557,8 +609,25 @@ impl App {
         }
         let (keys, m) = ctx.input(|i| {
             let k: Vec<Key> = [
-                Key::V, Key::H, Key::M, Key::D, Key::F, Key::N, Key::E, Key::R, Key::Delete, Key::Backspace, Key::F1, Key::F5,
-                Key::Escape, Key::Z, Key::Y, Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown,
+                Key::V,
+                Key::H,
+                Key::M,
+                Key::D,
+                Key::F,
+                Key::N,
+                Key::E,
+                Key::R,
+                Key::Delete,
+                Key::Backspace,
+                Key::F1,
+                Key::F5,
+                Key::Escape,
+                Key::Z,
+                Key::Y,
+                Key::ArrowLeft,
+                Key::ArrowRight,
+                Key::ArrowUp,
+                Key::ArrowDown,
             ]
             .into_iter()
             .filter(|k| i.key_pressed(*k))

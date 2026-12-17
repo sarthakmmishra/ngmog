@@ -214,14 +214,11 @@ impl Ctx<'_> {
         }
         let d = self.data.get(file).ok_or_else(|| anyhow!("no file loaded"))?;
         let p = d.plots.get(plot).ok_or_else(|| anyhow!("no such plot"))?;
-        let idx = p
-            .var_index(vec_name)
-            .or_else(|| p.var_index(&format!("v({vec_name})")))
-            .or_else(|| {
-                // v(x) when the file stores a bare name.
-                let l = vec_name.to_ascii_lowercase();
-                l.strip_prefix("v(").and_then(|s| s.strip_suffix(')')).and_then(|s| p.var_index(s))
-            });
+        let idx = p.var_index(vec_name).or_else(|| p.var_index(&format!("v({vec_name})"))).or_else(|| {
+            // v(x) when the file stores a bare name.
+            let l = vec_name.to_ascii_lowercase();
+            l.strip_prefix("v(").and_then(|s| s.strip_suffix(')')).and_then(|s| p.var_index(s))
+        });
         if let Some(i) = idx {
             return Ok(if p.members.len() == 1 {
                 Value::W(p.wave(0, i))
@@ -245,10 +242,14 @@ impl Ctx<'_> {
         let f = match self.eval(which, depth, &Memo::default())? {
             Value::Str(s) => self.find_file(&s)?,
             Value::S(c) if c.re >= 1.0 && (c.re as usize) <= self.data.len() => c.re as usize - 1,
-            v => bail!("infile(): file must be a name in quotes or a number 1..{}, got {}", self.data.len(), match v {
-                Value::S(c) => crate::fmt::eng(c.re, ""),
-                v => v.kind().to_string(),
-            }),
+            v => bail!(
+                "infile(): file must be a name in quotes or a number 1..{}, got {}",
+                self.data.len(),
+                match v {
+                    Value::S(c) => crate::fmt::eng(c.re, ""),
+                    v => v.kind().to_string(),
+                }
+            ),
         };
         let id = &self.data[self.file].plots[self.plot].id;
         let plot = self.data[f].plot(id).ok_or_else(|| anyhow!("infile(): {} has no plot {id}", self.data[f].file_name()))?;
@@ -281,10 +282,7 @@ fn unknown_name(name: &str, p: &crate::data::PlotData) -> String {
         };
     }
     if l.starts_with("i(") && !["i(v", "i(e", "i(h", "i(l", "i(b"].iter().any(|p| l.starts_with(p)) {
-        return format!(
-            "'{name}' is not in {}: ngspice saves currents of voltage sources only (add a 0 V source, or .save @r1[i])",
-            p.id
-        );
+        return format!("'{name}' is not in {}: ngspice saves currents of voltage sources only (add a 0 V source, or .save @r1[i])", p.id);
     }
     let leaf = l.trim_start_matches("v(").trim_end_matches(')');
     let mut near: Vec<&str> = p
@@ -307,11 +305,7 @@ fn unknown_name(name: &str, p: &crate::data::PlotData) -> String {
 }
 
 fn closest<'a>(word: &str, options: impl Iterator<Item = &'a str>) -> Option<&'a str> {
-    options
-        .map(|o| (levenshtein(word, &o.to_ascii_lowercase()), o))
-        .filter(|(d, _)| *d <= 2)
-        .min_by_key(|(d, _)| *d)
-        .map(|(_, o)| o)
+    options.map(|o| (levenshtein(word, &o.to_ascii_lowercase()), o)).filter(|(d, _)| *d <= 2).min_by_key(|(d, _)| *d).map(|(_, o)| o)
 }
 
 fn levenshtein(a: &str, b: &str) -> usize {
@@ -392,14 +386,8 @@ fn op_cx(op: char, a: Complex64, b: Complex64) -> Complex64 {
 
 fn map_y(y: &Y, s: Complex64, op: char, scalar_left: bool) -> Y {
     match y {
-        Y::Re(v) if s.im == 0.0 => {
-            Y::Re(v.iter().map(|&a| if scalar_left { op_re(op, s.re, a) } else { op_re(op, a, s.re) }).collect())
-        }
-        _ => Y::Cx(
-            (0..y.len())
-                .map(|i| if scalar_left { op_cx(op, s, y.get(i)) } else { op_cx(op, y.get(i), s) })
-                .collect(),
-        ),
+        Y::Re(v) if s.im == 0.0 => Y::Re(v.iter().map(|&a| if scalar_left { op_re(op, s.re, a) } else { op_re(op, a, s.re) }).collect()),
+        _ => Y::Cx((0..y.len()).map(|i| if scalar_left { op_cx(op, s, y.get(i)) } else { op_cx(op, y.get(i), s) }).collect()),
     }
 }
 
@@ -458,11 +446,7 @@ pub fn resample(w: &Wave, x: &[f64]) -> Y {
         Y::Cx(y) => {
             let re: Vec<f64> = y[..n].iter().map(|c| c.re).collect();
             let im: Vec<f64> = y[..n].iter().map(|c| c.im).collect();
-            Y::Cx(
-                x.iter()
-                    .map(|&t| Complex64::new(meas::value_at(&w.x[..n], &re, t), meas::value_at(&w.x[..n], &im, t)))
-                    .collect(),
-            )
+            Y::Cx(x.iter().map(|&t| Complex64::new(meas::value_at(&w.x[..n], &re, t), meas::value_at(&w.x[..n], &im, t))).collect())
         }
     }
 }

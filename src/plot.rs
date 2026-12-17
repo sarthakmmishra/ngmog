@@ -319,14 +319,23 @@ pub fn text_bg(p: &egui::Painter, pos: Pos2, anchor: Align2, text: &str, color: 
 }
 
 /// Axis grid + labels for one strip. X labels only when `x_labels`.
-pub fn draw_axes(p: &egui::Painter, r: Rect, xv: &XView, yv: &YView, x_labels: bool, x_unit: &str, y_unit: &str, grid: Color32, text: Color32) {
+pub fn draw_axes(
+    p: &egui::Painter,
+    r: Rect,
+    xv: &XView,
+    yv: &YView,
+    x_labels: bool,
+    x_unit: &str,
+    y_unit: &str,
+    grid: Color32,
+    text: Color32,
+) {
     draw_x_axis(p, r, xv, x_labels, x_unit, grid, text);
     let font = FontId::monospace(10.5);
     let stroke = Stroke::new(1.0, grid);
     // The unit is printed once, in the top-left corner of the gutter; tick labels are bare numbers.
-    let unit_rect = (!y_unit.is_empty()).then(|| {
-        p.text(pos2(r.left() - 4.0, r.top()), Align2::RIGHT_TOP, y_unit, FontId::proportional(11.5), text.gamma_multiply(1.4))
-    });
+    let unit_rect = (!y_unit.is_empty())
+        .then(|| p.text(pos2(r.left() - 4.0, r.top()), Align2::RIGHT_TOP, y_unit, FontId::proportional(11.5), text.gamma_multiply(1.4)));
     for v in lin_ticks(yv.y0, yv.y1, (r.height() / 35.0).max(2.0) as usize) {
         let y = yv.to_px(v, r);
         p.line_segment([pos2(r.left(), y), pos2(r.right(), y)], stroke);

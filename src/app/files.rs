@@ -42,7 +42,11 @@ impl App {
                 },
                 Cmd::Plot(e) if !self.data.is_empty() => {
                     let plot = self.data[self.sel.0].plots[self.sel.1].id.clone();
-                    if self.add_trace(e, self.sel.0, &plot, PlotMode::Here) { "ok".into() } else { format!("error: {}", self.status.trim_start_matches("Error: ")) }
+                    if self.add_trace(e, self.sel.0, &plot, PlotMode::Here) {
+                        "ok".into()
+                    } else {
+                        format!("error: {}", self.status.trim_start_matches("Error: "))
+                    }
                 }
                 Cmd::Plot(_) => "error: no file open (send table_set first)".into(),
                 Cmd::Unknown(w) => format!("error: unknown command {w}"),
@@ -106,7 +110,9 @@ impl App {
     /// The first file's saved session, once: on the first open however the file came
     /// (command line, menu, drop, a run, the socket, a background load).
     pub(super) fn try_session(&mut self) {
-        if !self.session_tried && let Some(first) = self.data.first().map(|d| d.path.clone()) {
+        if !self.session_tried
+            && let Some(first) = self.data.first().map(|d| d.path.clone())
+        {
             self.load_session(&first);
             self.auto_plot();
         }
@@ -451,7 +457,8 @@ impl App {
 
     /// Raw files dropped on the window open; a dropped netlist is selected and run.
     pub(super) fn dropped_files(&mut self, ctx: &egui::Context) {
-        let paths: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
+        let paths: Vec<PathBuf> =
+            ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
         let (nets, raws): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|p| is_netlist(p));
         self.open_many(&raws);
         for p in nets {

@@ -150,11 +150,13 @@ impl App {
                             Some(MKind::V { x: view(&views, s).from_px(p.x, rects[s]), dom })
                         }
                         Some(MKind::H { strip, .. }) if strip < ns => Some(MKind::H { strip, y: yvs[strip].from_px(p.y, rects[strip]) }),
-                        Some(MKind::P { trace, member, .. }) => self.curve_of(trace, member).filter(|c| !c.2.x.is_empty()).map(|(s, _, c)| {
-                            let (a, b) = (c.x[0], c.x[c.x.len() - 1]);
-                            let x = view(&views, s).from_px(p.x, rects[s]).max(a.min(b)).min(a.max(b));
-                            MKind::P { trace, member, x }
-                        }),
+                        Some(MKind::P { trace, member, .. }) => {
+                            self.curve_of(trace, member).filter(|c| !c.2.x.is_empty()).map(|(s, _, c)| {
+                                let (a, b) = (c.x[0], c.x[c.x.len() - 1]);
+                                let x = view(&views, s).from_px(p.x, rects[s]).max(a.min(b)).min(a.max(b));
+                                MKind::P { trace, member, x }
+                            })
+                        }
                         _ => None,
                     };
                     if let (Some(k), Some(m)) = (new_kind, self.markers.iter_mut().find(|m| m.id == id)) {
@@ -187,7 +189,8 @@ impl App {
         {
             let r = rects[s];
             self.push_zoom(false);
-            if (b.x - a.x).abs() > 6.0 && a.x >= plot.left()
+            if (b.x - a.x).abs() > 6.0
+                && a.x >= plot.left()
                 && let Some(v) = views.get_mut(&doms[s])
             {
                 let (x0, x1) = (v.from_px(a.x.min(b.x), r), v.from_px(a.x.max(b.x), r));
@@ -253,10 +256,10 @@ impl App {
         }
         // Reject degenerate views (zoomed past float precision, log through zero).
         for (k, v) in views.iter_mut() {
-            if !v.x0.is_finite() || !v.x1.is_finite() || v.x1 <= v.x0 || (v.log && v.x0 <= 0.0) {
-                if let Some(old) = self.xv.get(k) {
-                    *v = *old;
-                }
+            if (!v.x0.is_finite() || !v.x1.is_finite() || v.x1 <= v.x0 || (v.log && v.x0 <= 0.0))
+                && let Some(old) = self.xv.get(k)
+            {
+                *v = *old;
             }
         }
         self.xv = views;
@@ -284,8 +287,15 @@ impl App {
                         let lane = Rect::from_min_size(pos2(r.left(), r.top() + 3.0 + k as f32 * lane_h), vec2(r.width(), lane_h));
                         k += 1;
                         let name = if t.curves.len() > 1 { format!("{} {}", t.expr, c.label) } else { t.expr.clone() };
-                        let short: String = if name.chars().count() > 9 { name.chars().take(8).collect::<String>() + "…" } else { name.clone() };
-                        let rr = painter.text(pos2(r.left() - 4.0, lane.center().y), Align2::RIGHT_CENTER, short, FontId::monospace(10.0), c.color);
+                        let short: String =
+                            if name.chars().count() > 9 { name.chars().take(8).collect::<String>() + "…" } else { name.clone() };
+                        let rr = painter.text(
+                            pos2(r.left() - 4.0, lane.center().y),
+                            Align2::RIGHT_CENTER,
+                            short,
+                            FontId::monospace(10.0),
+                            c.color,
+                        );
                         self.legend_hits.push((rr, t.id));
                         if t.style == Style::Bus {
                             plot::draw_bus(&clip, c, &xvs[s], lane, c.color);
@@ -306,7 +316,13 @@ impl App {
                 }
             }
             for t in &self.strips[s].traces {
-                let w = if Some(t.id) == self.selected { self.cfg.line + 1.2 } else if t.style == Style::Eye { (self.cfg.line * 0.7).max(0.5) } else { self.cfg.line };
+                let w = if Some(t.id) == self.selected {
+                    self.cfg.line + 1.2
+                } else if t.style == Style::Eye {
+                    (self.cfg.line * 0.7).max(0.5)
+                } else {
+                    self.cfg.line
+                };
                 for (m, c) in t.curves.iter().enumerate() {
                     if !t.hidden.contains(&m) {
                         plot::draw_curve(&clip, c, &xvs[s], &yvs[s], *r, w);
@@ -320,7 +336,11 @@ impl App {
                 let mut text = t.expr.clone();
                 if t.curves.len() > 1 {
                     let shown = t.curves.len() - t.hidden.iter().filter(|&&m| m < t.curves.len()).count();
-                    text += &if shown == t.curves.len() { format!("  ({} runs)", t.curves.len()) } else { format!("  ({shown} of {} runs)", t.curves.len()) };
+                    text += &if shown == t.curves.len() {
+                        format!("  ({} runs)", t.curves.len())
+                    } else {
+                        format!("  ({shown} of {} runs)", t.curves.len())
+                    };
                 }
                 if !t.ghost.is_empty() {
                     text += "  (faint: previous run)";
@@ -350,7 +370,9 @@ impl App {
         self.draw_markers(&painter, &rects, &yvs, &xvs, &doms);
         if let Some(path) = self.svg_out.take() {
             // Everything above is on the painter's layer now: write it out as vectors.
-            let shapes: Vec<(Rect, egui::Shape)> = ui.ctx().graphics(|g| g.get(painter.layer_id()).map(|l| l.all_entries().map(|c| (c.clip_rect, c.shape.clone())).collect()).unwrap_or_default());
+            let shapes: Vec<(Rect, egui::Shape)> = ui.ctx().graphics(|g| {
+                g.get(painter.layer_id()).map(|l| l.all_entries().map(|c| (c.clip_rect, c.shape.clone())).collect()).unwrap_or_default()
+            });
             let svg = crate::svg::from_shapes(shapes.iter().map(|(c, s)| (*c, s)), area, self.th().bg);
             self.status = match std::fs::write(&path, svg) {
                 Ok(()) => format!("Saved {}", path.display()),
@@ -368,7 +390,10 @@ impl App {
         {
             let r = rects[hv.strip];
             painter.line_segment([pos2(hv.pos.x, r.top()), pos2(hv.pos.x, r.bottom())], Stroke::new(1.0, Color32::from_white_alpha(70)));
-            let shown = self.strips[hv.strip].traces.iter().flat_map(|t| t.curves.iter().enumerate().filter(|(m, _)| !t.hidden.contains(m)).map(|(_, c)| c));
+            let shown = self.strips[hv.strip]
+                .traces
+                .iter()
+                .flat_map(|t| t.curves.iter().enumerate().filter(|(m, _)| !t.hidden.contains(m)).map(|(_, c)| c));
             for c in shown {
                 if c.x.is_empty() || hv.x < c.x[0] || hv.x > c.x[c.x.len() - 1] {
                     continue;
@@ -386,10 +411,13 @@ impl App {
         let pre = self.snap(); // for edits made inside the menu (runs shown)
         let mut runs_changed = false;
         let marker = self.hit_marker(h.pos, rects, yvs);
-        let near = rects.get(h.strip).and_then(|r| self.nearest_curve(h.strip, h.pos, *r, &yvs[h.strip])).filter(|c| c.2 < 12.0).map(|c| c.0);
+        let near =
+            rects.get(h.strip).and_then(|r| self.nearest_curve(h.strip, h.pos, *r, &yvs[h.strip])).filter(|c| c.2 < 12.0).map(|c| c.0);
         // A legend entry, else the curve under the pointer.
         let near = self.legend_hits.iter().find(|(r, _)| r.contains(h.pos)).map(|(_, id)| *id).or(near);
-        let near = near.and_then(|id| self.find_trace(id)).map(|(_, t)| (t.id, t.expr.clone(), t.file, t.plot.clone(), t.xname.eq_ignore_ascii_case("time"), t.curves.len()));
+        let near = near
+            .and_then(|id| self.find_trace(id))
+            .map(|(_, t)| (t.id, t.expr.clone(), t.file, t.plot.clone(), t.xname.eq_ignore_ascii_case("time"), t.curves.len()));
         let mut tool = None;
         let mut act = 0u8;
         let mut tact = None;
@@ -497,7 +525,9 @@ impl App {
                 act = 5;
                 ui.close();
             }
-            if self.strips.get(h.strip).is_some_and(|s| s.y_manual.is_some()) && ui.button(format!("{}  Auto Y for this strip", icon::ARROWS_OUT_LINE_VERTICAL)).clicked() {
+            if self.strips.get(h.strip).is_some_and(|s| s.y_manual.is_some())
+                && ui.button(format!("{}  Auto Y for this strip", icon::ARROWS_OUT_LINE_VERTICAL)).clicked()
+            {
                 act = 6;
                 ui.close();
             }

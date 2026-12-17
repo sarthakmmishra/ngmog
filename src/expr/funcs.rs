@@ -88,7 +88,11 @@ pub const FUNCS: &[(&str, &str, &str)] = &[
     ("period", "period(w)", "Mean period"),
     ("dutycycle", "dutyCycle(w)", "Percent of time above mid level"),
     // AC
-    ("bandwidth", "bandwidth(w[, db=3.0103[, 'low'|'high'|'band']])", "'low' (default): f where |w| first falls db below its lowest-frequency value; 'high': last f below its highest-frequency value; 'band': width around the peak"),
+    (
+        "bandwidth",
+        "bandwidth(w[, db=3.0103[, 'low'|'high'|'band']])",
+        "'low' (default): f where |w| first falls db below its lowest-frequency value; 'high': last f below its highest-frequency value; 'band': width around the peak",
+    ),
     ("unitygainfreq", "unityGainFreq(w)", "Frequency where |w| falls through 1 (also ugf)"),
     ("phasemargin", "phaseMargin(w)", "180° + phase of loop gain w at unity gain (w must start near 0°, not inverted)"),
     ("gainmargin", "gainMargin(w)", "−dB of loop gain w where its phase reaches −180° (w must start near 0°, not inverted)"),
@@ -158,7 +162,9 @@ fn across_runs(name: &str, sig: &str, r: Vec<(String, f64)>, a: &[Value]) -> Res
     let mean = vals.iter().sum::<f64>() / n;
     Ok(match name {
         "mean" => Value::real(mean),
-        "stddev" => Value::real(if vals.len() < 2 { 0.0 } else { (vals.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (n - 1.0)).sqrt() }),
+        "stddev" => {
+            Value::real(if vals.len() < 2 { 0.0 } else { (vals.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (n - 1.0)).sqrt() })
+        }
         "yield" => {
             let (lo, hi) = (num(a, 1, None, sig)?, num(a, 2, None, sig)?);
             Value::real(100.0 * r.iter().filter(|v| v.1 >= lo && v.1 <= hi).count() as f64 / r.len() as f64)
@@ -166,7 +172,9 @@ fn across_runs(name: &str, sig: &str, r: Vec<(String, f64)>, a: &[Value]) -> Res
         "histogram" => Value::W(histogram(&vals, num(a, 1, Some(0.0), sig)?)),
         _ => {
             // sweep: x is the parameter that changes between runs ("v(vdd)=1.8"), else the run number.
-            let param = |l: &str, k: usize| l.split_whitespace().filter_map(|t| t.split_once('=')).nth(k).map(|(n, v)| (n.to_string(), v.to_string()));
+            let param = |l: &str, k: usize| {
+                l.split_whitespace().filter_map(|t| t.split_once('=')).nth(k).map(|(n, v)| (n.to_string(), v.to_string()))
+            };
             let k = (0..4).find(|&k| {
                 let ps: Vec<_> = r.iter().map(|(l, _)| param(l, k)).collect();
                 ps.iter().all(|p| p.as_ref().is_some_and(|p| crate::expr::parse::parse_number(&p.1).is_some()))
@@ -360,10 +368,7 @@ fn clip_wave(w: &Wave, x1: f64, x2: f64) -> Result<Wave> {
 fn loop_phase(w: &Wave, name: &str) -> Result<Vec<f64>> {
     let ph = unwrapped_phase(w);
     if ph[0] > 90.0 {
-        bail!(
-            "loop gain starts at {:.0}° phase, so it looks inverted (−T); use {name}(-w) for the loop gain T",
-            ph[0]
-        );
+        bail!("loop gain starts at {:.0}° phase, so it looks inverted (−T); use {name}(-w) for the loop gain T", ph[0]);
     }
     Ok(ph)
 }
@@ -395,10 +400,7 @@ fn pointwise(v: &Value, re: fn(f64) -> f64, cx: fn(Complex64) -> Complex64, sig:
 fn project(v: &Value, f: fn(Complex64) -> f64, sig: &str) -> Result<Value> {
     Ok(match v {
         Value::S(c) => Value::real(f(*c)),
-        Value::W(w) => Value::W(Wave {
-            y: Y::Re((0..w.y.len()).map(|i| f(w.y.get(i))).collect()),
-            ..w.clone()
-        }),
+        Value::W(w) => Value::W(Wave { y: Y::Re((0..w.y.len()).map(|i| f(w.y.get(i))).collect()), ..w.clone() }),
         v => bail!("expects a number or waveform, got {} — {sig}", v.kind()),
     })
 }
@@ -460,17 +462,11 @@ fn spectrum(w: &Wave, window: &str) -> Result<(Vec<f64>, Vec<Complex64>)> {
         _ => bail!("window must be 'hann' or 'rect'"),
     };
     let cg: f64 = win.iter().sum::<f64>() / n as f64;
-    let mut buf: Vec<Complex64> = (0..n)
-        .map(|k| Complex64::new(meas::value_at(&x, &y, t0 + k as f64 * dt) * win[k], 0.0))
-        .collect();
+    let mut buf: Vec<Complex64> = (0..n).map(|k| Complex64::new(meas::value_at(&x, &y, t0 + k as f64 * dt) * win[k], 0.0)).collect();
     rustfft::FftPlanner::new().plan_fft_forward(n).process(&mut buf);
     let half = n / 2 + 1;
     let f: Vec<f64> = (0..half).map(|k| k as f64 / (n as f64 * dt)).collect();
-    let amp: Vec<Complex64> = buf[..half]
-        .iter()
-        .enumerate()
-        .map(|(k, c)| c * (if k == 0 { 1.0 } else { 2.0 } / (n as f64 * cg)))
-        .collect();
+    let amp: Vec<Complex64> = buf[..half].iter().enumerate().map(|(k, c)| c * (if k == 0 { 1.0 } else { 2.0 } / (n as f64 * cg))).collect();
     Ok((f, amp))
 }
 
@@ -650,11 +646,14 @@ fn call1(name: &str, sig: &str, a: Vec<Value>) -> Result<Value> {
             if bits.is_empty() || bits.len() > 52 {
                 bail!("needs 1 to 52 bit waveforms — {sig}");
             }
-            let bits: Vec<(Arc<[f64]>, Arc<[f64]>, f64)> = bits.iter().map(|b| {
-                let (x, y) = xy(b);
-                let th = vth.unwrap_or_else(|| mid(&y));
-                (x, y, th)
-            }).collect();
+            let bits: Vec<(Arc<[f64]>, Arc<[f64]>, f64)> = bits
+                .iter()
+                .map(|b| {
+                    let (x, y) = xy(b);
+                    let th = vth.unwrap_or_else(|| mid(&y));
+                    (x, y, th)
+                })
+                .collect();
             let x0 = bits.iter().map(|b| b.0[0]).fold(f64::NEG_INFINITY, f64::max);
             let x1 = bits.iter().map(|b| b.0[b.0.len() - 1]).fold(f64::INFINITY, f64::min);
             if x1 <= x0 {

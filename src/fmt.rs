@@ -25,10 +25,8 @@ pub fn eng_digits(v: f64, unit: &str, digits: usize) -> String {
         return format!("{}{unit}", trim(format!("{v:.dec$}")));
     }
     // No P/E: SPICE reads P as pico. Beyond tera, plain exponent notation.
-    const P: [(&str, i32); 11] = [
-        ("a", -18), ("f", -15), ("p", -12), ("n", -9), ("u", -6), ("m", -3), ("", 0),
-        ("k", 3), ("Meg", 6), ("G", 9), ("T", 12),
-    ];
+    const P: [(&str, i32); 11] =
+        [("a", -18), ("f", -15), ("p", -12), ("n", -9), ("u", -6), ("m", -3), ("", 0), ("k", 3), ("Meg", 6), ("G", 9), ("T", 12)];
     let e = (v.abs().log10().floor() as i32).div_euclid(3) * 3;
     let Some(&(p, e)) = P.iter().find(|&&(_, pe)| pe == e) else {
         return format!("{v:.3e}{unit}");

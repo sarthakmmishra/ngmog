@@ -54,8 +54,13 @@ impl App {
                 });
                 ui.end_row();
                 ui.label("Interface size");
-                ui.add(egui::Slider::new(&mut self.cfg.scale, 0.75..=2.0).step_by(0.05).clamping(egui::SliderClamping::Never).custom_formatter(|v, _| format!("{:.0} %", v * 100.0)))
-                    .on_hover_text("Text, icons and panels. ctrl + / ctrl - also change it.");
+                ui.add(
+                    egui::Slider::new(&mut self.cfg.scale, 0.75..=2.0)
+                        .step_by(0.05)
+                        .clamping(egui::SliderClamping::Never)
+                        .custom_formatter(|v, _| format!("{:.0} %", v * 100.0)),
+                )
+                .on_hover_text("Text, icons and panels. ctrl + / ctrl - also change it.");
                 ui.end_row();
                 ui.label("Trace width");
                 ui.add(egui::Slider::new(&mut self.cfg.line, 0.5..=4.0).step_by(0.1).suffix(" px"));

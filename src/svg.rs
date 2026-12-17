@@ -86,12 +86,18 @@ fn shape(out: &mut String, s: &Shape, area: Rect) {
         Shape::LineSegment { points, stroke } => {
             if let Some(c) = paint("stroke", stroke.color) {
                 let [a, b] = points;
-                let _ = writeln!(out, r#"<line x1="{:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}"{c} stroke-width="{}"/>"#, a.x, a.y, b.x, b.y, stroke.width);
+                let _ = writeln!(
+                    out,
+                    r#"<line x1="{:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}"{c} stroke-width="{}"/>"#,
+                    a.x, a.y, b.x, b.y, stroke.width
+                );
             }
         }
         Shape::Path(p) => {
             let stroke = match &p.stroke.color {
-                ColorMode::Solid(c) if p.stroke.width > 0.0 => paint("stroke", *c).map(|c| format!(r#"{c} stroke-width="{}""#, p.stroke.width)),
+                ColorMode::Solid(c) if p.stroke.width > 0.0 => {
+                    paint("stroke", *c).map(|c| format!(r#"{c} stroke-width="{}""#, p.stroke.width))
+                }
                 _ => None,
             };
             let fill = paint("fill", p.fill).unwrap_or_else(|| r#" fill="none""#.into());

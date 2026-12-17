@@ -29,8 +29,18 @@ enum Tok {
 fn suffix(cs: &[char]) -> Option<(f64, usize)> {
     let l: String = cs.iter().take(3).flat_map(|c| c.to_lowercase()).collect();
     for (p, m) in [
-        ("meg", 1e6), ("mil", 25.4e-6), ("t", 1e12), ("g", 1e9), ("k", 1e3), ("m", 1e-3),
-        ("u", 1e-6), ("µ", 1e-6), ("n", 1e-9), ("p", 1e-12), ("f", 1e-15), ("a", 1e-18),
+        ("meg", 1e6),
+        ("mil", 25.4e-6),
+        ("t", 1e12),
+        ("g", 1e9),
+        ("k", 1e3),
+        ("m", 1e-3),
+        ("u", 1e-6),
+        ("µ", 1e-6),
+        ("n", 1e-9),
+        ("p", 1e-12),
+        ("f", 1e-15),
+        ("a", 1e-18),
     ] {
         if l.starts_with(p) {
             return Some((m, p.chars().count()));
@@ -152,9 +162,7 @@ fn lex(src: &str, is_func: &dyn Fn(&str) -> bool) -> Result<Vec<Tok>> {
             out.push(Tok::Op(c));
             i += 1;
         } else if c == '=' {
-            bail!(
-                "'=' is only for definitions at the start (name = expr); for .meas FIND/WHEN use value(w, x) or cross(w, level)"
-            );
+            bail!("'=' is only for definitions at the start (name = expr); for .meas FIND/WHEN use value(w, x) or cross(w, level)");
         } else {
             bail!("unexpected character '{c}'");
         }
@@ -333,10 +341,7 @@ mod tests {
         assert_eq!(p("\"run-2.raw:ac1:v(out)\""), Expr::Name("run-2.raw:ac1:v(out)".into()));
         assert_eq!(p("v1#branch"), Expr::Name("v1#branch".into()));
         assert_eq!(p("v(a, b)"), Expr::Bin('-', n("v(a)"), n("v(b)")));
-        assert_eq!(
-            p("db20(v(out)/v(in))"),
-            Expr::Call("db20".into(), vec![Expr::Bin('/', n("v(out)"), n("v(in)"))])
-        );
+        assert_eq!(p("db20(v(out)/v(in))"), Expr::Call("db20".into(), vec![Expr::Bin('/', n("v(out)"), n("v(in)"))]));
         assert_eq!(
             p("cross(v(o), 0.5, 1, 'rise')"),
             Expr::Call("cross".into(), vec![Expr::Name("v(o)".into()), Expr::Num(0.5), Expr::Num(1.0), Expr::Str("rise".into())])

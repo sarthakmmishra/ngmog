@@ -146,8 +146,14 @@ impl App {
             (0..self.data.len()).for_each(|i| self.reload(i));
         }
         gap(ui);
-        ui.add(TextEdit::singleline(&mut self.netlist).desired_width(160.0).min_size(egui::vec2(0.0, TOOL.y)).align(Align2::LEFT_CENTER).hint_text("netlist.cir"))
-            .on_hover_text(if self.netlist.is_empty() { "Netlist to run with ngspice" } else { &self.netlist });
+        ui.add(
+            TextEdit::singleline(&mut self.netlist)
+                .desired_width(160.0)
+                .min_size(egui::vec2(0.0, TOOL.y))
+                .align(Align2::LEFT_CENTER)
+                .hint_text("netlist.cir"),
+        )
+        .on_hover_text(if self.netlist.is_empty() { "Netlist to run with ngspice" } else { &self.netlist });
         if tool_btn(ui, icon::DOTS_THREE, "Choose netlist…", false, true, None).clicked() {
             self.pick_netlist();
         }
@@ -157,7 +163,16 @@ impl App {
             {
                 c.cancel();
             }
-        } else if tool_btn(ui, icon::PLAY, "Run ngspice (F5)", false, !self.netlist.trim().is_empty(), Some(Color32::from_rgb(110, 200, 110))).clicked() {
+        } else if tool_btn(
+            ui,
+            icon::PLAY,
+            "Run ngspice (F5)",
+            false,
+            !self.netlist.trim().is_empty(),
+            Some(Color32::from_rgb(110, 200, 110)),
+        )
+        .clicked()
+        {
             self.start_run(PathBuf::from(self.netlist.trim()), ctx);
         }
         gap(ui);
