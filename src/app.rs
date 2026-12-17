@@ -804,7 +804,7 @@ impl App {
             xv: self.xv.clone(),
         };
         let s = Session {
-            files: self.data.iter().map(|d| d.path.clone()).collect(),
+            files: self.data.iter().map(|d| d.path.canonicalize().unwrap_or_else(|_| d.path.clone())).collect(),
             pages,
             page: self.page,
             defs: self.def_order.iter().filter_map(|n| self.defs.get(&n.to_ascii_lowercase()).map(|v| (n.clone(), v.clone()))).collect(),
@@ -828,7 +828,10 @@ impl App {
             }
         };
         let mut file_map = vec![];
+        // Paths are absolute since tabs; older ones may be relative to the session's folder.
+        let dir = PathBuf::from(&p).parent().map(Path::to_path_buf).unwrap_or_default();
         for f in &s.files {
+            let f = &if f.is_relative() && !f.exists() { dir.join(f) } else { f.clone() };
             if !self.data.iter().any(|d| same_file(&d.path, f)) && f.exists() {
                 self.open(f);
             }
@@ -2037,7 +2040,8 @@ impl App {
     fn plot_ui(&mut self, ui: &mut Ui) {
         let (resp, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
         let area = resp.rect;
-        let has_traces = self.strips.iter().any(|s| s.traces.iter().any(|t| !t.curves.is_empty()));
+        // Traces that failed still get a strip, so their legend shows the error.
+        let has_traces = self.strips.iter().any(|s| !s.traces.is_empty());
         if !has_traces {
             painter.text(
                 area.center(),
@@ -2466,7 +2470,7 @@ impl App {
             }
         }
         if let (Some((a, b)), Some(r0)) = (self.delta_text(), rects.first()) {
-            plot::text_bg(painter, pos2(r0.right() - 4.0, r0.top() + 4.0), Align2::RIGHT_TOP, &format!("A→B  {a}\n       {b}"), Color32::from_rgb(255, 230, 90));
+            plot::text_bg(painter, pos2(r0.right() - 4.0, r0.bottom() - 4.0), Align2::RIGHT_BOTTOM, &format!("A→B  {a}\n       {b}"), Color32::from_rgb(255, 230, 90));
         }
     }
 }
