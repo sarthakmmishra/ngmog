@@ -1,0 +1,19 @@
+* Multiple plots in one raw: op + ac + tran, then a foreach family
+V1 in 0 DC 1 AC 1 PULSE(0 1 0 1n 1n 50n 100n)
+R1 in out 1k
+C1 out 0 10p
+.control
+set appendwrite
+op
+write multi.raw
+ac dec 20 1k 1g
+write multi.raw
+tran 0.1n 200n
+write multi.raw
+foreach rv 500 1k 2k
+  alter R1 $rv
+  tran 0.1n 200n
+  write family.raw v(out) v(in)
+end
+.endc
+.end

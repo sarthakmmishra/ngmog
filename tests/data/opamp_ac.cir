@@ -1,0 +1,16 @@
+* Two-pole amp in unity feedback loop-gain stand-in: open-loop H = 1e4/((1+s/w1)(1+s/w2)(1+s/w3))
+V1 in 0 DC 0 AC 1
+E1 a 0 in 0 1e4
+R1 a b 1k
+C1 b 0 159.15n
+E2 c 0 b 0 1
+R2 c d 1k
+C2 d 0 159.15p
+E3 e 0 d 0 1
+R3 e out 1k
+C3 out 0 3.183p
+.ac dec 50 1 1g
+.meas ac ugf WHEN vdb(out)=0 FALL=1
+.meas ac pm FIND vp(out) WHEN vdb(out)=0 FALL=1
+.print ac vdb(out)
+.end

@@ -1,0 +1,5 @@
+/target
+*.raw
+!tests/data/*.raw
+ngspice_wave-main.zip
+*.ngmog.json

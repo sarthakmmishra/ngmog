@@ -1,0 +1,12 @@
+* Series RLC band-pass, f0 ~ 5.03 kHz
+V1 in 0 DC 0 AC 1
+R1 in mid 100
+L1 mid x 10m
+C1 x out 100n
+R2 out 0 1k
+.ac dec 100 100 1meg
+.meas ac gmax MAX vdb(out)
+.meas ac fpeak WHEN vp(out)=0
+.meas ac f3lo WHEN vdb(out)=-3.9 RISE=1
+.print ac vdb(out)
+.end

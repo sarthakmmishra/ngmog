@@ -1,0 +1,8 @@
+* NMOS family of curves: nested DC sweep
+M1 d g 0 0 nmod W=10u L=1u
+.model nmod nmos level=1 vto=0.7 kp=100u lambda=0.02
+VD d 0 0
+VG g 0 0
+.dc VD 0 3 0.05 VG 1 3 0.5
+.print dc i(vd)
+.end

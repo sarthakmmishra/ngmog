@@ -1,0 +1,13 @@
+* ASCII raw of an AC + tran
+V1 in 0 DC 0 AC 1 SIN(0 1 1meg)
+R1 in out 1k
+C1 out 0 100p
+.control
+set filetype=ascii
+set appendwrite
+ac dec 10 1k 100meg
+write ascii.raw
+tran 10n 3u
+write ascii.raw
+.endc
+.end

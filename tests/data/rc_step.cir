@@ -1,0 +1,12 @@
+* RC step: 1k / 1n, tau = 1us
+V1 in 0 PULSE(0 1 1u 10n 10n 5u 10u)
+R1 in out 1k
+C1 out 0 1n
+.tran 10n 20u
+.meas tran trise TRIG v(out) VAL=0.1 RISE=1 TARG v(out) VAL=0.9 RISE=1
+.meas tran tavg AVG v(out) FROM=0 TO=20u
+.meas tran trms RMS v(out) FROM=0 TO=20u
+.meas tran tmax MAX v(out)
+.meas tran tdelay TRIG v(in) VAL=0.5 RISE=1 TARG v(out) VAL=0.5 RISE=1
+.meas tran tcross WHEN v(out)=0.5 FALL=1
+.end
