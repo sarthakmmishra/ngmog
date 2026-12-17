@@ -6,6 +6,16 @@ A waveform viewer and calculator for ngspice raw files, written in Rust (egui).
 
 ![Transient analysis: a small file is plotted on open, voltages and currents in separate strips](docs/transient.png)
 
+Install with Rust 1.88 or newer (Fedora: `sudo dnf install cargo`; elsewhere
+[rustup](https://rustup.rs)). File dialogs go through the desktop portal
+(xdg-desktop-portal). ngspice is only needed to run netlists.
+
+```sh
+cargo install --git https://github.com/sarthakmmishra/ngmog   # puts ngmog in ~/.cargo/bin
+```
+
+or from a clone:
+
 ```sh
 cargo build --release
 target/release/ngmog out.raw [more.raw ...]     # view raw files
@@ -209,3 +219,7 @@ Tabs, traces, strips, markers, definitions, measures, hidden runs and zoom are s
 
 `cargo test`. `tests/data/gen.sh` regenerates the raw files and the ngspice `.meas`
 reference logs that the calculator tests compare against.
+
+## License
+
+MIT: see [LICENSE](LICENSE).

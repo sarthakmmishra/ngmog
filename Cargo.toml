@@ -2,7 +2,10 @@
 name = "ngmog"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
 description = "Waveform viewer and calculator for ngspice raw files"
+license = "MIT"
+repository = "https://github.com/sarthakmmishra/ngmog"
 
 [dependencies]
 egui-phosphor = "0.15"
