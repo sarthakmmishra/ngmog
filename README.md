@@ -2,6 +2,10 @@
 
 A waveform viewer and calculator for ngspice raw files, written in Rust (egui).
 
+![AC analysis in three strips (dB, phase, current) with vertical, horizontal and A/B delta markers](docs/ac-markers.png)
+
+![Transient analysis: a small file is plotted on open, voltages and currents in separate strips](docs/transient.png)
+
 ```sh
 cargo build --release
 target/release/ngmog out.raw [more.raw ...]     # view raw files
