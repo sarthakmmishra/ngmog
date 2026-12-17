@@ -1,8 +1,11 @@
 pub mod data;
 pub mod expr;
 pub mod fmt;
+pub mod listen;
 pub mod meas;
+pub mod measures;
 pub mod raw;
 pub mod app;
 pub mod plot;
 pub mod run;
+pub mod svg;

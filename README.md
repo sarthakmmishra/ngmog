@@ -34,7 +34,12 @@ Output goes to the *ngspice log* tab of the bottom drawer (ctrl-J). Note that ng
 is used — use the calculator instead, or write the raw from a `.control` block.
 
 Open raw files are watched: re-running a simulation anywhere reloads them, keeping
-traces, markers and definitions (traces are re-bound by name).
+traces, markers and definitions (traces are re-bound by name). The curves from before
+the reload stay on screen faintly, to compare with the new run (*View ▸ Clear previous
+run*, or turn it off there). The ■ button stops a running ngspice.
+
+Raw files over 16 MiB load in the background. Long traces are drawn from a min/max
+pyramid, so zooming a million-point transient stays smooth.
 
 ## Plotting
 
@@ -47,7 +52,8 @@ starts a new strip. Raw and netlist files can be dropped on the window.
 
 The icon bar under the menus holds open/reload, the netlist and Run, the signals
 panel and drawer toggles, fit / zoom back / new strip / new tab, the marker tools,
-and CSV/PNG export.
+and CSV/PNG export. *File ▸ Save plot as SVG* writes the strips as vectors;
+*View ▸ Light theme* is for slides and printing.
 
 **Tabs.** ctrl-T (or the ⊞ icon) opens another viewer tab with its own strips,
 markers and zoom; tabs appear above the plot once there are two. Double-click a tab
@@ -59,7 +65,10 @@ to rename it, right-click to duplicate or close, ctrl-PgUp/PgDn to switch.
 | shift-wheel, or wheel over the Y labels | zoom Y of that strip |
 | left- or middle-drag | pan |
 | right-drag | box zoom |
-| right-click | menu: markers here, delete marker, remove trace, zoom out / back, fit, auto Y |
+| right-click | menu: markers here, delete marker, zoom out / back, fit, auto Y |
+| right-click a trace or its legend | statistics, spectrum (FFT), SNR / SINAD / SFDR / ENOB / THD, runs shown, compare with another file, remove |
+| ctrl-click a legend entry | statistics over the visible range: avg, rms, min, max, pp, integral |
+| click a run in the legend | hide / show that run of a sweep |
 | F / Backspace | fit all / zoom back |
 | click trace or legend, Del | select, remove |
 | N | new strip |
@@ -123,6 +132,12 @@ Functions (see *Help ▸ Calculator functions* in the app):
 | transforms | `deriv integ clip shift sample xval fft thd` |
 | measures | `ymax ymin xmax xmin pp avg rms integral value cross ncross delay riseTime fallTime slewRate overshoot settlingTime frequency period dutyCycle` |
 | AC | `bandwidth unityGainFreq (ugf) phaseMargin gainMargin gainAt` |
+| spectrum | `snr sinad sfdr enob` (coherent over the last whole periods of f0, like `thd`) |
+| eye | `eye(w, ui)` overlays each unit interval; `eyeHeight eyeWidth jitter` |
+| plots | `xy(a, b)` (b against a), `digital(w[, vth])` (a logic lane), `bus(b0, b1, ...[, vth])` (hex values) |
+| checks | `monotonic(w)`, `inBounds(w, lo, hi)` (waves or numbers), `maxDev(w, ref)` |
+| sweeps | `sweep(m)` (one number per run against the swept parameter), `mean stddev histogram yield(m, lo, hi)` |
+| files | `infile('run2.raw', expr)` or `infile(2, expr)`: expr in another open file |
 
 Examples:
 
@@ -144,9 +159,43 @@ the rest), and `name = expr` works there too:
 ngmog calc tran.raw 'p = v(vdd) * -i(vdd)' 'avg(p)' 'ymax(p)'
 ```
 
+A result with one number per run (e.g. `bandwidth(v(out))` on a Monte Carlo family) gets
+*plot vs sweep*, *histogram* and *mean, σ* buttons in the Results tab.
+
+## Measures
+
+The *Measures* tab of the drawer is a list of expressions with optional min/max limits
+(SPICE suffixes allowed). **Add the calculator expression** adds what is typed in the
+calculator. Every reload or run checks them again: each shows PASS or FAIL, the tab
+counts failures, and the status line says how many failed. On a sweep every run must
+pass; a run that gives `NaN` fails.
+
+The list is saved in the session, so a script can check a simulation:
+
+```
+ngspice -b -r tran.raw tran.cir && ngmog check tran.raw     # exit status 1 if any fails
+```
+
+## xschem
+
+`ngmog --listen` (or *View ▸ Listen for xschem*) accepts gaw-style commands on
+127.0.0.1:2020 (`--listen=PORT` for another port), one per line, with one reply line
+each (`ok` or `error: ...`):
+
+```
+table_set rc.raw            # the file the next nets come from (opened if needed)
+copyvar v(out) sel #ff0000  # plot it (gaw's command; the colour is ignored)
+plot db20(v(out)/v(in))     # any calculator expression
+open other.raw
+```
+
+This follows the protocol xschem uses for gaw, but has not been tried with xschem
+itself. Commands are answered while the window draws frames: a minimised window
+answers late. Any local program can connect while it listens.
+
 ## Sessions
 
-Tabs, traces, strips, markers, definitions and zoom are saved on exit to
+Tabs, traces, strips, markers, definitions, measures, hidden runs and zoom are saved on exit to
 `<first file>.raw.ngmog.json` and restored when that file is opened again
 (*File ▸ Save session* saves now).
 

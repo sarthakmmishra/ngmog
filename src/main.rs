@@ -10,7 +10,9 @@ usage:
   ngmog [file.raw | netlist.cir ...]          open the viewer
   ngmog info <file.raw>                       list plots and vectors
   ngmog calc <file.raw> [-p plot] [--csv] <expr>...
-                                              evaluate expressions (e.g. 'bandwidth(v(out))')";
+                                              evaluate expressions (e.g. 'bandwidth(v(out))')
+  ngmog check <file.raw | session.ngmog.json> check the measures saved in the session
+                                              (exit status 1 if any fails)";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -21,6 +23,7 @@ fn main() {
         }
         Some("info") => info(&args[1..]),
         Some("calc") => calc(&args[1..]),
+        Some("check") => check(&args[1..]),
         _ => ngmog_gui(args),
     };
     if let Err(e) = r {
@@ -125,6 +128,51 @@ fn calc(args: &[String]) -> Result<()> {
     }
     if failed > 0 {
         bail!("{failed} expression{} failed", if failed == 1 { "" } else { "s" });
+    }
+    Ok(())
+}
+
+/// The parts of a viewer session that `check` needs.
+#[derive(serde::Deserialize)]
+struct Session {
+    files: Vec<PathBuf>,
+    #[serde(default)]
+    defs: Vec<(String, String)>,
+    #[serde(default)]
+    measures: Vec<ngmog::measures::Measure>,
+}
+
+fn check(args: &[String]) -> Result<()> {
+    let [path] = args else { bail!("{USAGE}") };
+    let session = if path.ends_with(".ngmog.json") { PathBuf::from(path) } else { PathBuf::from(format!("{path}.ngmog.json")) };
+    let text = std::fs::read_to_string(&session).map_err(|e| anyhow::anyhow!("{}: {e}", session.display()))?;
+    let s: Session = serde_json::from_str(&text)?;
+    if s.measures.is_empty() {
+        bail!("{} has no measures (add them in the viewer's Measures tab)", session.display());
+    }
+    let dir = session.parent().map(PathBuf::from).unwrap_or_default();
+    let data = s
+        .files
+        .iter()
+        .map(|f| Dataset::load(&if f.is_relative() && !f.exists() { dir.join(f) } else { f.clone() }))
+        .collect::<Result<Vec<_>>>()?;
+    let defs: HashMap<String, String> = s.defs.into_iter().map(|(n, v)| (n.to_ascii_lowercase(), v)).collect();
+    let mut failed = 0;
+    for m in &s.measures {
+        let o = ngmog::measures::check(&data, m.file, &defs, m);
+        let word = match o.pass {
+            Some(true) => "PASS",
+            Some(false) => {
+                failed += 1;
+                "FAIL"
+            }
+            None => "    ",
+        };
+        let lim = format!("[{} .. {}]", if m.lo.is_empty() { "" } else { &m.lo }, if m.hi.is_empty() { "" } else { &m.hi });
+        println!("{word}  {}  = {}  {}", m.expr, o.text, if o.pass.is_some() { lim } else { String::new() });
+    }
+    if failed > 0 {
+        bail!("{failed} of {} measures failed", s.measures.len());
     }
     Ok(())
 }

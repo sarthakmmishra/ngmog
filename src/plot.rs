@@ -18,24 +18,92 @@ pub struct Curve {
     pub y: Arc<[f64]>,
     pub color: Color32,
     pub log_x: bool,
+    /// x never decreases. False for xy() curves, which are drawn point to point.
+    pub sorted: bool,
+    pub mm: Arc<MinMax>,
 }
 
 impl Curve {
+    pub fn new(label: String, x: Arc<[f64]>, y: Arc<[f64]>, color: Color32, log_x: bool) -> Curve {
+        let sorted = x.windows(2).all(|w| !(w[1] < w[0]));
+        let mm = Arc::new(MinMax::new(&y));
+        Curve { label, x, y, color, log_x, sorted, mm }
+    }
+    fn n(&self) -> usize {
+        self.x.len().min(self.y.len())
+    }
     pub fn y_at(&self, x: f64) -> f64 {
+        if !self.sorted {
+            return f64::NAN;
+        }
         meas::value_at(&self.x, &self.y, x)
+    }
+    /// Index range of samples with x0 <= x <= x1, plus one on each side.
+    fn span(&self, x0: f64, x1: f64) -> (usize, usize) {
+        let n = self.n();
+        let a = meas::lower_index(&self.x[..n], x0);
+        let b = (self.x[..n].partition_point(|&v| v <= x1) + 1).min(n);
+        (a, b)
     }
     /// (min, max) of finite y over [x0, x1].
     pub fn y_range(&self, x0: f64, x1: f64) -> Option<(f64, f64)> {
-        let n = self.x.len().min(self.y.len());
-        let a = meas::lower_index(&self.x[..n], x0);
-        let b = self.x[..n].partition_point(|&v| v <= x1).min(n - 1) + 1;
-        let mut r: Option<(f64, f64)> = None;
-        for &v in &self.y[a..b.min(n)] {
-            if v.is_finite() {
-                r = Some(r.map_or((v, v), |(lo, hi)| (lo.min(v), hi.max(v))));
-            }
+        let n = self.n();
+        if n == 0 {
+            return None;
         }
-        r
+        let (a, b) = if self.sorted { self.span(x0, x1) } else { (0, n) };
+        let (lo, hi) = self.mm.range(&self.y[..n], a, b);
+        (lo <= hi).then_some((lo, hi))
+    }
+}
+
+/// Min/max of blocks of 64, 64², ... samples, so the envelope of any index
+/// range costs O(64·levels) instead of O(n): large transients stay smooth to
+/// zoom and pan.
+#[derive(Default)]
+pub struct MinMax {
+    levels: Vec<(Vec<f64>, Vec<f64>)>,
+}
+
+const B: usize = 64;
+
+impl MinMax {
+    pub fn new(y: &[f64]) -> MinMax {
+        let mut levels: Vec<(Vec<f64>, Vec<f64>)> = vec![];
+        let (mut lo, mut hi): (&[f64], &[f64]) = (y, y);
+        while lo.len() >= 4 * B {
+            let l: Vec<f64> = lo.chunks(B).map(|c| c.iter().copied().fold(f64::INFINITY, f64::min)).collect();
+            let h: Vec<f64> = hi.chunks(B).map(|c| c.iter().copied().fold(f64::NEG_INFINITY, f64::max)).collect();
+            levels.push((l, h));
+            let last = levels.last().unwrap();
+            (lo, hi) = (&last.0[..], &last.1[..]);
+        }
+        MinMax { levels }
+    }
+
+    /// (min, max) of the finite values of y[a..b]; (inf, -inf) if none.
+    pub fn range(&self, y: &[f64], a: usize, b: usize) -> (f64, f64) {
+        self.q(0, y, y, a, b.min(y.len()))
+    }
+
+    fn q(&self, level: usize, lo: &[f64], hi: &[f64], a: usize, b: usize) -> (f64, f64) {
+        let scan = |a: usize, b: usize| {
+            let l = lo[a..b].iter().copied().fold(f64::INFINITY, f64::min);
+            let h = hi[a..b].iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            (l, h)
+        };
+        if a >= b {
+            return (f64::INFINITY, f64::NEG_INFINITY);
+        }
+        if b - a <= 2 * B || level >= self.levels.len() {
+            return scan(a, b);
+        }
+        let (ba, bb) = (a.div_ceil(B), b / B);
+        let (l1, h1) = scan(a, ba * B);
+        let (l2, h2) = scan(bb * B, b);
+        let up = &self.levels[level];
+        let (l3, h3) = self.q(level + 1, &up.0, &up.1, ba, bb);
+        (l1.min(l2).min(l3), h1.max(h2).max(h3))
     }
 }
 
@@ -137,72 +205,69 @@ pub fn log_ticks(a: f64, b: f64) -> Vec<(f64, bool)> {
 /// Screen points for a curve: real samples when sparse, a min/max envelope
 /// per pixel column when dense. Non-finite samples break the line.
 pub fn curve_paths(c: &Curve, xv: &XView, yv: &YView, r: Rect) -> Vec<Vec<Pos2>> {
-    let n = c.x.len().min(c.y.len());
+    let n = c.n();
     if n == 0 {
         return vec![];
     }
-    let (x0, x1) = (xv.x0.min(xv.x1), xv.x0.max(xv.x1));
-    let a = meas::lower_index(&c.x[..n], x0);
-    let b = (c.x[..n].partition_point(|&v| v <= x1) + 1).min(n);
     let ypx = |y: f64| yv.to_px(y, r).clamp(r.top() - 1e4, r.bottom() + 1e4);
     let mut paths = vec![];
     let mut cur: Vec<Pos2> = vec![];
-    let dense = (b - a) as f32 > 2.0 * r.width();
-    if !dense {
+    let ok = |x: f64, y: f64| y.is_finite() && x.is_finite() && (!xv.log || x > 0.0);
+    if !c.sorted {
+        // xy(): point to point, skipping points that land on the previous pixel.
+        for i in 0..n {
+            let (x, y) = (c.x[i], c.y[i]);
+            if !ok(x, y) {
+                if !cur.is_empty() {
+                    paths.push(std::mem::take(&mut cur));
+                }
+                continue;
+            }
+            let p = pos2(xv.to_px(x, r).clamp(r.left() - 1e4, r.right() + 1e4), ypx(y));
+            if cur.last().is_none_or(|q: &Pos2| (q.x - p.x).abs() + (q.y - p.y).abs() > 0.7) {
+                cur.push(p);
+            }
+        }
+        if !cur.is_empty() {
+            paths.push(cur);
+        }
+        return paths;
+    }
+    let (x0, x1) = (xv.x0.min(xv.x1), xv.x0.max(xv.x1));
+    let (a, b) = c.span(x0, x1);
+    if (b - a) as f32 <= 2.0 * r.width() {
         for i in a..b {
             let (x, y) = (c.x[i], c.y[i]);
-            if y.is_finite() && (!xv.log || x > 0.0) {
+            if ok(x, y) {
                 cur.push(pos2(xv.to_px(x, r), ypx(y)));
             } else if !cur.is_empty() {
                 paths.push(std::mem::take(&mut cur));
             }
         }
     } else {
-        // Per column: first, min, max, last (min/max in sample order).
-        let mut col = i32::MIN;
-        let (mut first, mut lo, mut hi, mut last) = (0.0, 0.0, 0.0, 0.0);
-        let (mut ilo, mut ihi) = (0, 0);
-        let flush = |cur: &mut Vec<Pos2>, col: i32, f: f64, lo: f64, hi: f64, l: f64, lo_first: bool| {
-            let px = col as f32 + 0.5;
-            cur.push(pos2(px, ypx(f)));
-            let (m1, m2) = if lo_first { (lo, hi) } else { (hi, lo) };
-            cur.push(pos2(px, ypx(m1)));
-            cur.push(pos2(px, ypx(m2)));
-            cur.push(pos2(px, ypx(l)));
-        };
-        for i in a..b {
-            let (x, y) = (c.x[i], c.y[i]);
-            if !y.is_finite() || (xv.log && x <= 0.0) {
-                if col != i32::MIN {
-                    flush(&mut cur, col, first, lo, hi, last, ilo < ihi);
-                    col = i32::MIN;
+        // Per pixel column: first, min, max, last. The extremes come from the
+        // min/max pyramid, so this costs O(width · log n), not O(n).
+        let xs = &c.x[..n];
+        let mut i = a;
+        let mut col = r.left().floor();
+        while i < b && col <= r.right() + 1.0 {
+            let edge = xv.from_px(col + 1.0, r);
+            let j = (i + xs[i..b].partition_point(|&v| v < edge)).max(i + 1);
+            let (lo, hi) = c.mm.range(&c.y[..n], i, j);
+            let (first, last) = (c.y[i], c.y[j - 1]);
+            if lo <= hi {
+                let px = xv.to_px(xs[i], r).max(col) + 0.5;
+                let (m1, m2) = if last >= first { (lo, hi) } else { (hi, lo) };
+                for v in [first, m1, m2, last] {
+                    if v.is_finite() {
+                        cur.push(pos2(px, ypx(v)));
+                    }
                 }
-                if !cur.is_empty() {
-                    paths.push(std::mem::take(&mut cur));
-                }
-                continue;
+            } else if !cur.is_empty() {
+                paths.push(std::mem::take(&mut cur));
             }
-            let px = xv.to_px(x, r).floor() as i32;
-            if px != col {
-                if col != i32::MIN {
-                    flush(&mut cur, col, first, lo, hi, last, ilo < ihi);
-                }
-                col = px;
-                (first, lo, hi, last, ilo, ihi) = (y, y, y, y, i, i);
-            } else {
-                if y < lo {
-                    lo = y;
-                    ilo = i;
-                }
-                if y > hi {
-                    hi = y;
-                    ihi = i;
-                }
-                last = y;
-            }
-        }
-        if col != i32::MIN {
-            flush(&mut cur, col, first, lo, hi, last, ilo < ihi);
+            i = j;
+            col = (xv.to_px(xs[i.min(n - 1)], r).floor()).max(col + 1.0);
         }
     }
     if !cur.is_empty() {
@@ -211,17 +276,40 @@ pub fn curve_paths(c: &Curve, xv: &XView, yv: &YView, r: Rect) -> Vec<Vec<Pos2>>
     paths
 }
 
+/// Light plot theme: label backgrounds turn white. Set by the app each frame.
+pub static LIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn text_bg(p: &egui::Painter, pos: Pos2, anchor: Align2, text: &str, color: Color32) -> Rect {
     let font = FontId::monospace(11.0);
     let galley = p.layout_no_wrap(text.to_string(), font, color);
     let rect = anchor.anchor_size(pos, galley.size()).expand(2.0);
-    p.rect_filled(rect, 2.0, Color32::from_black_alpha(190));
+    let bg = if LIGHT.load(std::sync::atomic::Ordering::Relaxed) { Color32::from_white_alpha(215) } else { Color32::from_black_alpha(190) };
+    p.rect_filled(rect, 2.0, bg);
     p.galley(rect.min + vec2(2.0, 2.0), galley, color);
     rect
 }
 
 /// Axis grid + labels for one strip. X labels only when `x_labels`.
 pub fn draw_axes(p: &egui::Painter, r: Rect, xv: &XView, yv: &YView, x_labels: bool, x_unit: &str, y_unit: &str, grid: Color32, text: Color32) {
+    draw_x_axis(p, r, xv, x_labels, x_unit, grid, text);
+    let font = FontId::monospace(10.5);
+    let stroke = Stroke::new(1.0, grid);
+    // The unit is printed once, in the top-left corner of the gutter; tick labels are bare numbers.
+    let unit_rect = (!y_unit.is_empty()).then(|| {
+        p.text(pos2(r.left() - 4.0, r.top()), Align2::RIGHT_TOP, y_unit, FontId::proportional(11.5), text.gamma_multiply(1.4))
+    });
+    for v in lin_ticks(yv.y0, yv.y1, (r.height() / 35.0).max(2.0) as usize) {
+        let y = yv.to_px(v, r);
+        p.line_segment([pos2(r.left(), y), pos2(r.right(), y)], stroke);
+        if unit_rect.is_none_or(|u| y > u.bottom() + 6.0) {
+            p.text(pos2(r.left() - 4.0, y), Align2::RIGHT_CENTER, crate::fmt::tick(v, y_unit), font.clone(), text);
+        }
+    }
+    p.rect_stroke(r, 0.0, Stroke::new(1.0, grid.gamma_multiply(1.6)), egui::StrokeKind::Inside);
+}
+
+/// Vertical grid lines and (when `x_labels`) the X tick labels under the strip.
+pub fn draw_x_axis(p: &egui::Painter, r: Rect, xv: &XView, x_labels: bool, x_unit: &str, grid: Color32, text: Color32) {
     let font = FontId::monospace(10.5);
     let stroke = Stroke::new(1.0, grid);
     let faint = Stroke::new(1.0, grid.gamma_multiply(0.45));
@@ -242,18 +330,6 @@ pub fn draw_axes(p: &egui::Painter, r: Rect, xv: &XView, yv: &YView, x_labels: b
             }
         }
     }
-    // The unit is printed once, in the top-left corner of the gutter; tick labels are bare numbers.
-    let unit_rect = (!y_unit.is_empty()).then(|| {
-        p.text(pos2(r.left() - 4.0, r.top()), Align2::RIGHT_TOP, y_unit, FontId::proportional(11.5), text.gamma_multiply(1.4))
-    });
-    for v in lin_ticks(yv.y0, yv.y1, (r.height() / 35.0).max(2.0) as usize) {
-        let y = yv.to_px(v, r);
-        p.line_segment([pos2(r.left(), y), pos2(r.right(), y)], stroke);
-        if unit_rect.is_none_or(|u| y > u.bottom() + 6.0) {
-            p.text(pos2(r.left() - 4.0, y), Align2::RIGHT_CENTER, crate::fmt::tick(v, y_unit), font.clone(), text);
-        }
-    }
-    p.rect_stroke(r, 0.0, Stroke::new(1.0, grid.gamma_multiply(1.6)), egui::StrokeKind::Inside);
 }
 
 pub fn draw_curve(p: &egui::Painter, c: &Curve, xv: &XView, yv: &YView, r: Rect, width: f32) {
@@ -263,6 +339,32 @@ pub fn draw_curve(p: &egui::Painter, c: &Curve, xv: &XView, yv: &YView, r: Rect,
             p.circle_filled(path[0], width + 1.0, c.color);
         } else {
             p.add(Shape::line(path, stroke));
+        }
+    }
+}
+
+/// A bus lane: one box per value, with the value in hex where it fits.
+pub fn draw_bus(p: &egui::Painter, c: &Curve, xv: &XView, r: Rect, color: Color32) {
+    let n = c.x.len().min(c.y.len());
+    let stroke = Stroke::new(1.2, color);
+    let (top, bot, mid) = (r.top() + 3.0, r.bottom() - 3.0, r.center().y);
+    let mut i = 0;
+    while i + 1 < n {
+        let (a, b, v) = (xv.to_px(c.x[i], r).max(r.left()), xv.to_px(c.x[i + 1], r).min(r.right()), c.y[i]);
+        i += 2;
+        if b < r.left() || a > r.right() || b <= a {
+            continue;
+        }
+        let k = 3f32.min((b - a) / 2.0);
+        p.add(Shape::closed_line(
+            vec![pos2(a, mid), pos2(a + k, top), pos2(b - k, top), pos2(b, mid), pos2(b - k, bot), pos2(a + k, bot)],
+            stroke,
+        ));
+        let label = if v.is_finite() { format!("{:X}", v as u64) } else { "?".into() };
+        let font = FontId::monospace(10.0);
+        let g = p.layout_no_wrap(label, font, color);
+        if g.size().x + 2.0 * k + 2.0 < b - a {
+            p.galley(pos2(0.5 * (a + b) - 0.5 * g.size().x, mid - 0.5 * g.size().y), g, color);
         }
     }
 }
@@ -318,7 +420,7 @@ mod tests {
         let n = 100_000;
         let x: Arc<[f64]> = (0..n).map(|i| i as f64).collect();
         let y: Arc<[f64]> = (0..n).map(|i| if i == 54_321 { 1.0 } else { 0.0 }).collect();
-        let c = Curve { label: String::new(), x, y, color: Color32::WHITE, log_x: false };
+        let c = Curve::new(String::new(), x, y, Color32::WHITE, false);
         let r = Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 100.0));
         let xv = XView { x0: 0.0, x1: n as f64, log: false };
         let yv = YView { y0: 0.0, y1: 1.0 };
@@ -326,5 +428,15 @@ mod tests {
         let pts: usize = paths.iter().map(Vec::len).sum();
         assert!(pts <= 4 * 501);
         assert!(paths.iter().flatten().any(|p| p.y.abs() < 1e-3), "spike lost");
+    }
+
+    #[test]
+    fn pyramid_matches_scan() {
+        let y: Vec<f64> = (0..200_000).map(|i| ((i as f64) * 0.37).sin() * (1.0 + (i % 977) as f64)).collect();
+        let mm = MinMax::new(&y);
+        for (a, b) in [(0, 200_000), (5, 70), (123, 150_001), (4095, 4097), (64, 128), (199_000, 200_000)] {
+            let scan = y[a..b].iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), &v| (l.min(v), h.max(v)));
+            assert_eq!(mm.range(&y, a, b), scan, "{a}..{b}");
+        }
     }
 }

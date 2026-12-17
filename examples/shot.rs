@@ -2,6 +2,8 @@
 //! GUI without touching the rest of the desktop:
 //!     cargo run --release --example shot -- out.png [ngmog args...]
 //! `out.png --glyphs` instead shows candidate icon glyphs of the bundled fonts.
+//! Options before the ngmog args set the view up (see `App::shot_option`):
+//!     --light  --measures  --stats  --svg=plot.svg
 use std::sync::mpsc::{Receiver, channel};
 
 use eframe::egui;
@@ -59,7 +61,12 @@ fn main() {
         opts,
         Box::new(move |cc| {
             let (done_tx, done) = channel();
-            let inner = (!glyphs).then(|| ngmog::app::App::new(cc, args));
+            let (opts, args): (Vec<String>, Vec<String>) = args.into_iter().partition(|a| a.starts_with("--"));
+            let inner = (!glyphs).then(|| {
+                let mut app = ngmog::app::App::new(cc, args);
+                opts.iter().for_each(|o| app.shot_option(o));
+                app
+            });
             Ok(Box::new(Shot { inner, out, frame: 0, done, done_tx }))
         }),
     )

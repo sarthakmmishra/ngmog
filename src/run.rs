@@ -3,7 +3,9 @@
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 pub enum RunMsg {
@@ -31,8 +33,26 @@ pub fn command_for(netlist: &Path) -> std::io::Result<(Command, Option<PathBuf>)
     Ok((cmd, raw))
 }
 
-pub fn start(netlist: PathBuf, repaint: impl Fn() + Send + Clone + 'static) -> Receiver<RunMsg> {
+/// Stops a running ngspice.
+#[derive(Clone, Default)]
+pub struct Cancel {
+    child: Arc<Mutex<Option<std::process::Child>>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Cancel {
+    pub fn cancel(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(c) = self.child.lock().unwrap().as_mut() {
+            let _ = c.kill();
+        }
+    }
+}
+
+pub fn start(netlist: PathBuf, repaint: impl Fn() + Send + Clone + 'static) -> (Receiver<RunMsg>, Cancel) {
     let (tx, rx) = channel();
+    let cancel = Cancel::default();
+    let handle = cancel.clone();
     std::thread::spawn(move || {
         let send = |tx: &Sender<RunMsg>, m: RunMsg| {
             let _ = tx.send(m);
@@ -49,7 +69,7 @@ pub fn start(netlist: PathBuf, repaint: impl Fn() + Send + Clone + 'static) -> R
         };
         send(&tx, RunMsg::Line(format!("$ {cmd:?}")));
         let child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
-        let mut child = match child {
+        let child = match child {
             Ok(c) => c,
             Err(e) => {
                 send(&tx, RunMsg::Line(format!("cannot start ngspice: {e}")));
@@ -57,7 +77,13 @@ pub fn start(netlist: PathBuf, repaint: impl Fn() + Send + Clone + 'static) -> R
                 return;
             }
         };
-        let err = child.stderr.take().unwrap();
+        let mut child = child;
+        let (out, err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+        // The child lives in the shared slot so Stop can kill it while we read its output.
+        *handle.child.lock().unwrap() = Some(child);
+        if handle.stop.load(Ordering::SeqCst) {
+            handle.cancel();
+        }
         let (tx2, r2) = (tx.clone(), repaint.clone());
         let t = std::thread::spawn(move || {
             for l in BufReader::new(err).lines().map_while(Result::ok) {
@@ -65,11 +91,16 @@ pub fn start(netlist: PathBuf, repaint: impl Fn() + Send + Clone + 'static) -> R
                 r2();
             }
         });
-        for l in BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok) {
+        for l in BufReader::new(out).lines().map_while(Result::ok) {
             send(&tx, RunMsg::Line(l));
         }
         let _ = t.join();
-        let ok = child.wait().map(|s| s.success()).unwrap_or(false);
+        let status = handle.child.lock().unwrap().take().map(|mut c| c.wait());
+        let stopped = handle.stop.load(Ordering::SeqCst);
+        if stopped {
+            send(&tx, RunMsg::Line("stopped".into()));
+        }
+        let ok = !stopped && matches!(status, Some(Ok(s)) if s.success());
         let mut raws: Vec<PathBuf> = raw.into_iter().collect();
         if raws.is_empty() {
             let dir = netlist.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
@@ -86,7 +117,7 @@ pub fn start(netlist: PathBuf, repaint: impl Fn() + Send + Clone + 'static) -> R
         }
         send(&tx, RunMsg::Done { ok, raws });
     });
-    rx
+    (rx, cancel)
 }
 
 #[cfg(test)]

@@ -111,6 +111,9 @@ fn alias(name: &str) -> &str {
 }
 
 /// Canonical (lowercase, de-aliased) function name.
+/// X variable of eye() curves: time within one unit interval.
+pub const EYE_X: &str = "time in UI";
+
 pub fn canonical(name: &str) -> &'static str {
     let l = name.to_ascii_lowercase();
     let a = alias(&l);
@@ -569,7 +572,9 @@ fn call1(name: &str, sig: &str, a: Vec<Value>) -> Result<Value> {
             for k in 0..n as usize {
                 let s = t0 + k as f64 * t;
                 let c = clip_wave(&w, s, s + t)?;
-                m.push((format!("UI {}", k + 1), Value::W(Wave { x: c.x.iter().map(|v| v - s).collect(), ..c })));
+                // Its own x domain, so the eye gets its own axis (0..T) beside the transient.
+                let x = c.x.iter().map(|v| v - s).collect();
+                m.push((format!("UI {}", k + 1), Value::W(Wave { x, xname: EYE_X.into(), ..c })));
             }
             Value::F(m)
         }
