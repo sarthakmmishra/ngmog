@@ -198,7 +198,7 @@ fn split_sweep(base: &str, x: Arc<[f64]>, cols: Vec<Y>, vars: &[raw::RawVar]) ->
     let n = x.len();
     let mut cuts = vec![0];
     if n > 2 {
-        let dir = (x[1] - x[0]).signum();
+        let dir = x.windows(2).map(|w| (w[1] - w[0]).signum()).find(|&d| d != 0.0).unwrap_or(0.0);
         for i in 1..n {
             if dir != 0.0 && (x[i] - x[i - 1]).signum() == -dir {
                 cuts.push(i);

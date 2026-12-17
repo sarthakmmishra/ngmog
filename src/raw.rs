@@ -79,6 +79,11 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<RawPlot>> {
     Ok(plots)
 }
 
+fn looks_like_header(b: &[u8]) -> bool {
+    let b = &b[b.iter().position(|&c| c != b'\n' && c != b'\r').unwrap_or(b.len())..];
+    ["Title:", "Date:", "Plotname:", "Command:", "Flags:"].iter().any(|h| b.starts_with(h.as_bytes()))
+}
+
 fn line_at(bytes: &[u8], pos: usize) -> (&str, usize) {
     let end = bytes[pos..].iter().position(|&b| b == b'\n').map_or(bytes.len(), |i| pos + i);
     let line = std::str::from_utf8(&bytes[pos..end]).unwrap_or("");
@@ -152,7 +157,14 @@ fn parse_one(
         if avail < n_points {
             truncated = true;
         }
-        let np = n_points.min(avail);
+        let mut np = n_points.min(avail);
+        // ngspice can write more points than "No. Points" says (seen with
+        // `.options interp`): whole trailing points that are not another plot's
+        // header belong to this plot.
+        let rest = &bytes[pos + np * stride..];
+        if !truncated && !rest.is_empty() && rest.len() % stride == 0 && !looks_like_header(rest) {
+            np = avail;
+        }
         let f = |i: usize| f64::from_le_bytes(bytes[pos + i * 8..pos + i * 8 + 8].try_into().unwrap());
         cols = (0..n_vars)
             .map(|v| {

@@ -96,8 +96,10 @@ pub fn deriv(x: &[f64], y: &[f64]) -> Vec<f64> {
         return vec![0.0; n];
     }
     let mut d = vec![0.0; n];
-    d[0] = (y[1] - y[0]) / (x[1] - x[0]);
-    d[n - 1] = (y[n - 1] - y[n - 2]) / (x[n - 1] - x[n - 2]);
+    // One-sided at the ends, skipping repeated x (ngspice repeats t=0 and breakpoints).
+    let one_sided = |i: usize, j: usize| if x[j] != x[i] { (y[j] - y[i]) / (x[j] - x[i]) } else { 0.0 };
+    d[0] = one_sided(0, (1..n).find(|&j| x[j] != x[0]).unwrap_or(1));
+    d[n - 1] = one_sided((0..n - 1).rev().find(|&j| x[j] != x[n - 1]).unwrap_or(n - 2), n - 1);
     for i in 1..n - 1 {
         let (h1, h2) = (x[i] - x[i - 1], x[i + 1] - x[i]);
         if h1 <= 0.0 || h2 <= 0.0 {
@@ -125,11 +127,9 @@ pub fn rms(x: &[f64], y: &[f64]) -> f64 {
 
 /// (index of min, index of max)
 pub fn argminmax(y: &[f64]) -> Option<(usize, usize)> {
-    if y.is_empty() {
-        return None;
-    }
-    let (mut lo, mut hi) = (0, 0);
-    for (i, &v) in y.iter().enumerate() {
+    let first = y.iter().position(|v| !v.is_nan())?;
+    let (mut lo, mut hi) = (first, first);
+    for (i, &v) in y.iter().enumerate().skip(first) {
         if v < y[lo] {
             lo = i;
         }
@@ -254,6 +254,14 @@ mod tests {
         for i in 1..4 {
             assert!((d[i] - 2.0 * x[i]).abs() < 1e-12, "{i}: {}", d[i]);
         }
+    }
+
+    #[test]
+    fn repeated_x() {
+        let x = [0.0, 0.0, 0.0, 1.0, 2.0];
+        let y = [0.0, 0.0, 0.0, 1.0, 2.0];
+        assert!(deriv(&x, &y).iter().all(|v| v.is_finite()));
+        assert_eq!(argminmax(&[f64::NAN, 1.0, -1.0]), Some((2, 1)));
     }
 
     #[test]

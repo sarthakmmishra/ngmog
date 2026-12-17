@@ -74,3 +74,15 @@ fn truncated_binary() {
     let plots = ngmog::raw::parse(&b[..b.len() - 1000]).unwrap();
     assert!(plots[0].n_points() < 2036 && plots[0].n_points() > 2000);
 }
+
+#[test]
+fn extra_points_beyond_header_count() {
+    // ngspice with `.options interp` writes more points than "No. Points" claims.
+    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/rc_step.raw");
+    let mut b = std::fs::read(p).unwrap();
+    let extra: Vec<u8> = b[b.len() - 2 * 32..].to_vec(); // two more 4-var points
+    b.extend(extra);
+    let plots = ngmog::raw::parse(&b).unwrap();
+    assert_eq!(plots.len(), 1);
+    assert_eq!(plots[0].n_points(), 2038);
+}
