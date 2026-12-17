@@ -43,6 +43,29 @@ pub const FUNCS: &[(&str, &str, &str)] = &[
     ("xval", "xval(w)", "Waveform of the x values of w"),
     ("fft", "fft(w[, 'hann'|'rect'])", "Spectrum (peak amplitude) after uniform resampling"),
     ("thd", "thd(w, f0[, n=10])", "Total harmonic distortion in %, over the last whole periods of f0"),
+    ("snr", "snr(w, f0[, n=10])", "Signal-to-noise ratio in dB (harmonics 2..n excluded), coherent over the last whole periods of f0"),
+    ("sinad", "sinad(w, f0)", "Signal to noise-and-distortion in dB, coherent over the last whole periods of f0"),
+    ("sfdr", "sfdr(w, f0)", "Spurious-free dynamic range in dB: fundamental over the largest other spectral line"),
+    ("enob", "enob(w, f0)", "Effective number of bits, (sinad - 1.76) / 6.02"),
+    // eye, XY, digital
+    ("eye", "eye(w, T[, t0])", "Eye diagram: one curve per unit interval T, starting at t0 (default: start of w)"),
+    ("eyeheight", "eyeHeight(w, T[, t0])", "Vertical eye opening at the middle of the unit interval, about the mid level"),
+    ("eyewidth", "eyeWidth(w, T[, t0])", "Horizontal eye opening: T minus the spread of mid-level crossings"),
+    ("jitter", "jitter(w, T[, t0])", "Peak-to-peak spread of mid-level crossings relative to the clock T"),
+    ("xy", "xy(wx, wy)", "wy plotted against wx (Lissajous, transfer curve from a transient, ...)"),
+    ("digital", "digital(w[, vth])", "0/1 logic wave: 1 where w > vth (default: mid level), with vertical edges"),
+    ("bus", "bus(msb, ..., lsb[, vth])", "Integer value of several bits (each thresholded at vth, default: its mid level)"),
+    // checks
+    ("monotonic", "monotonic(w[, 'rise'|'fall'])", "1 if w never moves against the direction (default: from first to last value), else 0"),
+    ("inbounds", "inBounds(w, lo, hi)", "1 if lo <= w <= hi everywhere (lo, hi: numbers or waveforms, i.e. an envelope), else 0"),
+    ("maxdev", "maxDev(w, ref)", "Largest |w - ref| (ref: number or waveform, interpolated onto w)"),
+    // sweeps, corners, Monte Carlo
+    ("sweep", "sweep(f)", "A family of numbers (one per run) as a waveform over the swept parameter (or run index)"),
+    ("mean", "mean(f)", "Mean over the runs of a family of numbers; for a waveform, its time-weighted average"),
+    ("stddev", "stddev(f)", "Sample standard deviation over the runs; for a waveform, time-weighted"),
+    ("histogram", "histogram(f[, bins])", "Histogram of the runs (or of a waveform's samples) as a step curve"),
+    ("yield", "yield(f, lo, hi)", "Percent of runs with lo <= value <= hi (NaN runs count as failures)"),
+    ("infile", "infile('file.raw' | n, expr)", "expr evaluated in another open file (by name or 1-based index), same plot id"),
     // scalar measures
     ("ymax", "ymax(w)", "Maximum y"),
     ("ymin", "ymin(w)", "Minimum y"),
@@ -77,7 +100,7 @@ fn alias(name: &str) -> &str {
         "db" | "vdb" => "db20",
         "ph" | "vp" => "phase",
         "cph" => "phaseunwrap",
-        "average" | "mean" => "avg",
+        "average" => "avg",
         "gainat" => "value",
         "ugf" => "unitygainfreq",
         "vm" => "mag",
@@ -103,7 +126,143 @@ pub fn is_func(name: &str) -> bool {
 pub fn call(name: &str, args: Vec<Value>) -> Result<Value> {
     let name = alias(name).to_string();
     let Some(&(_, sig, _)) = FUNCS.iter().find(|f| f.0 == name) else { bail!("unknown function") };
+    // These look at all runs of a family at once instead of one run at a time.
+    if matches!(name.as_str(), "sweep" | "mean" | "stddev" | "histogram" | "yield")
+        && let Some(v) = runs(args.first())
+    {
+        return across_runs(&name, sig, v, &args);
+    }
     broadcast(args, &|a| call1(&name, sig, a))
+}
+
+/// (label, value) of each run when `v` is a family of numbers.
+fn runs(v: Option<&Value>) -> Option<Vec<(String, f64)>> {
+    let Some(Value::F(m)) = v else { return None };
+    m.iter()
+        .map(|(l, v)| match v {
+            Value::S(c) => Some((l.clone(), c.re)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn across_runs(name: &str, sig: &str, r: Vec<(String, f64)>, a: &[Value]) -> Result<Value> {
+    let vals: Vec<f64> = r.iter().map(|v| v.1).filter(|v| v.is_finite()).collect();
+    if vals.is_empty() {
+        bail!("no run has a value");
+    }
+    let n = vals.len() as f64;
+    let mean = vals.iter().sum::<f64>() / n;
+    Ok(match name {
+        "mean" => Value::real(mean),
+        "stddev" => Value::real(if vals.len() < 2 { 0.0 } else { (vals.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (n - 1.0)).sqrt() }),
+        "yield" => {
+            let (lo, hi) = (num(a, 1, None, sig)?, num(a, 2, None, sig)?);
+            Value::real(100.0 * r.iter().filter(|v| v.1 >= lo && v.1 <= hi).count() as f64 / r.len() as f64)
+        }
+        "histogram" => Value::W(histogram(&vals, num(a, 1, Some(0.0), sig)?)),
+        _ => {
+            // sweep: x is the parameter that changes between runs ("v(vdd)=1.8"), else the run number.
+            let param = |l: &str, k: usize| l.split_whitespace().filter_map(|t| t.split_once('=')).nth(k).map(|(n, v)| (n.to_string(), v.to_string()));
+            let k = (0..4).find(|&k| {
+                let ps: Vec<_> = r.iter().map(|(l, _)| param(l, k)).collect();
+                ps.iter().all(|p| p.as_ref().is_some_and(|p| crate::expr::parse::parse_number(&p.1).is_some()))
+                    && ps.windows(2).any(|w| w[0].as_ref().map(|p| &p.1) != w[1].as_ref().map(|p| &p.1))
+            });
+            let (xname, mut pts): (String, Vec<(f64, f64)>) = match k {
+                Some(k) => (
+                    param(&r[0].0, k).unwrap().0,
+                    r.iter().map(|(l, v)| (crate::expr::parse::parse_number(&param(l, k).unwrap().1).unwrap(), *v)).collect(),
+                ),
+                None => ("run".into(), r.iter().enumerate().map(|(i, (_, v))| ((i + 1) as f64, *v)).collect()),
+            };
+            pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let x: Arc<[f64]> = pts.iter().map(|p| p.0).collect();
+            Value::W(Wave { x, y: Y::Re(pts.iter().map(|p| p.1).collect()), log_x: false, xname })
+        }
+    })
+}
+
+/// Step-shaped histogram of `v`; bins = 0 picks sqrt(n), at most 100.
+fn histogram(v: &[f64], bins: f64) -> Wave {
+    let (lo, hi) = v.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &x| (a.min(x), b.max(x)));
+    let nb = if bins >= 1.0 { bins as usize } else { (v.len() as f64).sqrt().ceil() as usize }.clamp(1, 100);
+    let (lo, hi) = if hi > lo { (lo, hi) } else { (lo - 0.5, hi + 0.5) };
+    let w = (hi - lo) / nb as f64;
+    let mut c = vec![0.0; nb];
+    for &x in v {
+        c[(((x - lo) / w) as usize).min(nb - 1)] += 1.0;
+    }
+    let (mut x, mut y) = (vec![lo], vec![0.0]);
+    for (i, &n) in c.iter().enumerate() {
+        let (a, b) = (lo + i as f64 * w, lo + (i + 1) as f64 * w);
+        x.extend([a, b]);
+        y.extend([n, n]);
+    }
+    x.push(hi);
+    y.push(0.0);
+    Wave { x: x.into(), y: Y::Re(y.into()), log_x: false, xname: "value".into() }
+}
+
+/// Last k whole periods of f0, rectangular window: harmonic h lands on bin h*k.
+fn coherent(w: &Wave, f0: f64) -> Result<(Vec<f64>, usize)> {
+    if w.y.is_complex() {
+        bail!("needs a real (transient) waveform");
+    }
+    let (t0, t1) = (w.x[0], w.x[w.len() - 1]);
+    let k = ((t1 - t0) * f0 * (1.0 + 1e-9)).floor();
+    if !(f0 > 0.0) || k < 1.0 {
+        bail!("needs at least one whole period of f0");
+    }
+    let w = clip_wave(w, t1 - k / f0, t1)?;
+    let (_, amp) = spectrum(&w, "rect")?;
+    let p: Vec<f64> = amp.iter().map(|c| c.norm_sqr()).collect();
+    if p.get(k as usize).is_none_or(|&v| v == 0.0) {
+        bail!("no signal at f0");
+    }
+    Ok((p, k as usize))
+}
+
+/// Mid level of a real wave.
+fn mid(y: &[f64]) -> f64 {
+    let (lo, hi) = meas::argminmax(y).unwrap_or((0, 0));
+    0.5 * (y[lo] + y[hi])
+}
+
+/// Step wave of a predicate sampled between events: (x0, v0), (t1, v0), (t1, v1) ...
+fn steps(x0: f64, x1: f64, events: &mut Vec<f64>, value_at: impl Fn(f64) -> f64, like: &Wave) -> Wave {
+    events.sort_by(f64::total_cmp);
+    events.dedup();
+    let mut bounds = vec![x0];
+    bounds.extend(events.iter().copied().filter(|&t| t > x0 && t < x1));
+    bounds.push(x1);
+    let (mut x, mut y) = (vec![], vec![]);
+    for seg in bounds.windows(2) {
+        let v = value_at(0.5 * (seg[0] + seg[1]));
+        x.extend([seg[0], seg[1]]);
+        y.extend([v, v]);
+    }
+    Wave { x: x.into(), y: Y::Re(y.into()), log_x: like.log_x, xname: like.xname.clone() }
+}
+
+/// Mid-level crossings of w, as phases in [0, T) of the clock T starting at t0.
+fn crossing_phases(x: &[f64], y: &[f64], t: f64, t0: f64) -> Vec<f64> {
+    let m = mid(y);
+    let mut ph: Vec<f64> = meas::crossings(x, y, m, Edge::Either).iter().map(|c| (c - t0).rem_euclid(t)).collect();
+    ph.sort_by(f64::total_cmp);
+    ph
+}
+
+/// Largest gap between crossing phases around the clock circle = eye width.
+fn eye_opening(ph: &[f64], t: f64) -> Result<f64> {
+    if ph.len() < 2 {
+        bail!("needs at least two mid-level crossings");
+    }
+    let mut gap = ph[0] + t - ph[ph.len() - 1];
+    for w in ph.windows(2) {
+        gap = gap.max(w[1] - w[0]);
+    }
+    Ok(gap)
 }
 
 // ---- argument helpers ------------------------------------------------------
@@ -370,32 +529,172 @@ fn call1(name: &str, sig: &str, a: Vec<Value>) -> Result<Value> {
             let (f, amp) = spectrum(&w, &win)?;
             Value::W(Wave { x: f.into(), y: Y::Cx(amp.into()), log_x: false, xname: "frequency".into() })
         }
-        "thd" => {
+        "thd" | "snr" | "sinad" | "sfdr" | "enob" => {
+            let w = wave(&a, 0, sig)?;
+            let f0 = num(&a, 1, None, sig)?;
+            let (p, k) = coherent(&w, f0)?;
+            let nh = (num(&a, 2, Some(10.0), sig)?.max(1.0) as usize).min((p.len() - 1) / k);
+            let harm: f64 = (2..=nh).map(|h| p[h * k]).sum();
+            let sig_p = p[k];
+            // Everything but DC and the fundamental is noise or distortion.
+            let rest: f64 = p.iter().enumerate().filter(|&(i, _)| i != 0 && i != k).map(|(_, v)| v).sum();
+            let db = |r: f64| 10.0 * r.log10();
+            Value::real(match name {
+                "thd" => 100.0 * (harm / sig_p).sqrt(),
+                "snr" => db(sig_p / (rest - harm)),
+                "sinad" => db(sig_p / rest),
+                "enob" => (db(sig_p / rest) - 1.76) / 6.02,
+                _ => {
+                    let spur = p.iter().enumerate().filter(|&(i, _)| i != 0 && i != k).map(|(_, v)| *v).fold(0.0, f64::max);
+                    db(sig_p / spur)
+                }
+            })
+        }
+        "eye" => {
+            let w = wave(&a, 0, sig)?;
+            let t = num(&a, 1, None, sig)?;
+            let t0 = num(&a, 2, Some(w.x[0]), sig)?;
+            let end = w.x[w.len() - 1];
+            if !(t > 0.0) {
+                bail!("T must be positive");
+            }
+            let n = ((end - t0) / t * (1.0 + 1e-9)).floor();
+            if n < 1.0 {
+                bail!("no whole unit interval T after t0");
+            }
+            if n > 5000.0 {
+                bail!("{n} unit intervals; clip() the wave to at most 5000");
+            }
+            let mut m = vec![];
+            for k in 0..n as usize {
+                let s = t0 + k as f64 * t;
+                let c = clip_wave(&w, s, s + t)?;
+                m.push((format!("UI {}", k + 1), Value::W(Wave { x: c.x.iter().map(|v| v - s).collect(), ..c })));
+            }
+            Value::F(m)
+        }
+        "eyeheight" | "eyewidth" | "jitter" => {
             let w = wave(&a, 0, sig)?;
             if w.y.is_complex() {
                 bail!("needs a real (transient) waveform");
             }
-            let f0 = num(&a, 1, None, sig)?;
-            let nh = num(&a, 2, Some(10.0), sig)?;
-            let (t0, t1) = (w.x[0], w.x[w.len() - 1]);
-            let k = ((t1 - t0) * f0 * (1.0 + 1e-9)).floor();
-            if !(f0 > 0.0) || k < 1.0 {
-                bail!("needs at least one whole period of f0");
+            let t = num(&a, 1, None, sig)?;
+            let t0 = num(&a, 2, Some(w.x[0]), sig)?;
+            if !(t > 0.0) {
+                bail!("T must be positive");
             }
-            // Coherent record: the last k whole periods with a rectangular window,
-            // so harmonic h lands exactly on bin h*k and nothing leaks.
-            let w = clip_wave(&w, t1 - k / f0, t1)?;
-            let (_, amp) = spectrum(&w, "rect")?;
-            let k = k as usize;
-            let bin = |h: usize| amp.get(h * k).map_or(0.0, |c| c.norm());
-            let a1 = bin(1);
-            if a1 == 0.0 {
-                bail!("no signal at f0");
+            let (x, y) = xy(&w);
+            if name == "eyeheight" {
+                let m = mid(&y);
+                let (mut hi, mut lo) = (f64::INFINITY, f64::NEG_INFINITY);
+                let mut k = 0.0;
+                loop {
+                    let tc = t0 + (k + 0.5) * t;
+                    if tc > x[x.len() - 1] {
+                        break;
+                    }
+                    if tc >= x[0] {
+                        let v = meas::value_at(&x, &y, tc);
+                        if v > m { hi = hi.min(v) } else { lo = lo.max(v) }
+                    }
+                    k += 1.0;
+                }
+                if !hi.is_finite() || !lo.is_finite() {
+                    bail!("needs both high and low bits at the middle of the unit interval");
+                }
+                Value::real(hi - lo)
+            } else {
+                let open = eye_opening(&crossing_phases(&x, &y, t, t0), t)?;
+                Value::real(if name == "eyewidth" { open } else { t - open })
             }
-            let nh = (nh.max(1.0) as usize).min(amp.len() / k);
-            let h: f64 = (2..=nh).map(|h| bin(h).powi(2)).sum();
-            Value::real(100.0 * h.sqrt() / a1)
         }
+        "xy" => {
+            let (wx, wy) = (wave(&a, 0, sig)?, wave(&a, 1, sig)?);
+            let (_, yx, yy) = super::eval::align(&wx, &wy)?;
+            let x: Arc<[f64]> = (0..yx.len()).map(|i| yx.get(i).re).collect();
+            Value::W(Wave { x, y: yy, log_x: false, xname: "xy".into() })
+        }
+        "digital" => {
+            let w = wave(&a, 0, sig)?;
+            let (x, y) = xy(&w);
+            let vth = num(&a, 1, Some(mid(&y)), sig)?;
+            let mut ev = meas::crossings(&x, &y, vth, Edge::Either);
+            Value::W(steps(x[0], x[x.len() - 1], &mut ev, |t| (meas::value_at(&x, &y, t) > vth) as u8 as f64, &w))
+        }
+        "bus" => {
+            let vth = match a.last() {
+                Some(Value::S(c)) => Some(c.re),
+                _ => None,
+            };
+            let bits: Vec<Wave> = (0..a.len() - vth.is_some() as usize).map(|i| wave(&a, i, sig)).collect::<Result<_>>()?;
+            if bits.is_empty() || bits.len() > 52 {
+                bail!("needs 1 to 52 bit waveforms — {sig}");
+            }
+            let bits: Vec<(Arc<[f64]>, Arc<[f64]>, f64)> = bits.iter().map(|b| {
+                let (x, y) = xy(b);
+                let th = vth.unwrap_or_else(|| mid(&y));
+                (x, y, th)
+            }).collect();
+            let x0 = bits.iter().map(|b| b.0[0]).fold(f64::NEG_INFINITY, f64::max);
+            let x1 = bits.iter().map(|b| b.0[b.0.len() - 1]).fold(f64::INFINITY, f64::min);
+            if x1 <= x0 {
+                bail!("the bits do not overlap in x");
+            }
+            let mut ev: Vec<f64> = bits.iter().flat_map(|(x, y, th)| meas::crossings(x, y, *th, Edge::Either)).collect();
+            let val = |t: f64| bits.iter().fold(0.0, |acc, (x, y, th)| 2.0 * acc + (meas::value_at(x, y, t) > *th) as u8 as f64);
+            Value::W(steps(x0, x1, &mut ev, val, &wave(&a, 0, sig)?))
+        }
+        "inbounds" => {
+            let w = wave(&a, 0, sig)?;
+            let (lo, hi) = (a.get(1).cloned().ok_or_else(|| anyhow!("{sig}"))?, a.get(2).cloned().ok_or_else(|| anyhow!("{sig}"))?);
+            let above = super::eval::binop('-', Value::W(w.clone()), lo)?;
+            let below = super::eval::binop('-', hi, Value::W(w))?;
+            let ok = |v: &Value| match v {
+                Value::W(d) => d.y.real_view().iter().all(|v| *v >= 0.0 || v.is_nan()) && !d.y.is_complex(),
+                Value::S(c) => c.re >= 0.0,
+                _ => false,
+            };
+            Value::real((ok(&above) && ok(&below)) as u8 as f64)
+        }
+        "maxdev" => {
+            let w = wave(&a, 0, sig)?;
+            let r = a.get(1).cloned().ok_or_else(|| anyhow!("{sig}"))?;
+            match super::eval::binop('-', Value::W(w), r)? {
+                Value::W(d) => Value::real(d.y.real_view().iter().copied().filter(|v| v.is_finite()).map(f64::abs).fold(0.0, f64::max)),
+                Value::S(c) => Value::real(c.norm()),
+                v => bail!("got {}", v.kind()),
+            }
+        }
+        "monotonic" => {
+            let w = wave(&a, 0, sig)?;
+            let (_, y) = xy(&w);
+            let rising = match a.get(1) {
+                None => y[y.len() - 1] >= y[0],
+                Some(Value::Str(s)) if s.eq_ignore_ascii_case("rise") => true,
+                Some(Value::Str(s)) if s.eq_ignore_ascii_case("fall") => false,
+                Some(_) => bail!("direction must be 'rise' or 'fall'"),
+            };
+            let ok = y.windows(2).all(|p| if rising { p[1] >= p[0] } else { p[1] <= p[0] });
+            Value::real(ok as u8 as f64)
+        }
+        "sweep" | "yield" => bail!("needs a family of numbers, one per run, e.g. {name}(ugf(v(out))) on a swept plot"),
+        "histogram" => {
+            let w = wave(&a, 0, sig)?;
+            let v: Vec<f64> = w.y.real_view().iter().copied().filter(|v| v.is_finite()).collect();
+            Value::W(histogram(&v, num(&a, 1, Some(0.0), sig)?))
+        }
+        "mean" => {
+            let w = wave(&a, 0, sig)?;
+            let (x, y) = xy(&w);
+            Value::real(meas::avg(&x, &y))
+        }
+        "stddev" => {
+            let w = wave(&a, 0, sig)?;
+            let (x, y) = xy(&w);
+            let (m, r) = (meas::avg(&x, &y), meas::rms(&x, &y));
+            Value::real((r * r - m * m).max(0.0).sqrt())
+        }
+        "infile" => bail!("infile() is evaluated by the calculator itself"),
         _ => {
             // Scalar measurements on one waveform.
             let w = wave(&a, 0, sig)?;

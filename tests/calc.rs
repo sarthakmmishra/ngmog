@@ -169,3 +169,69 @@ fn definitions_are_memoized() {
     Ctx { data: &data, file: 0, plot: 0, defs: &defs }.eval_str("ymax(d25)").unwrap();
     assert!(t.elapsed().as_secs_f64() < 2.0);
 }
+
+#[test]
+fn adc_spectrum_metrics() {
+    // thd.cir: fundamental 1.0375, 2nd 0.05, 3rd 0.0125 (see the deck).
+    let f = "thd.raw";
+    let thd = 0.05f64.hypot(0.0125) / 1.0375;
+    close(num(f, "sinad(v(out), 1k)"), -20.0 * thd.log10(), 1e-3);
+    close(num(f, "enob(v(out), 1k)"), (-20.0 * thd.log10() - 1.76) / 6.02, 1e-3);
+    close(num(f, "sfdr(v(out), 1k)"), 20.0 * (1.0375f64 / 0.05).log10(), 1e-3);
+    assert!(num(f, "snr(v(in), 1k)") > 90.0, "a clean sine has no noise floor to speak of");
+}
+
+#[test]
+fn eye_and_jitter() {
+    let f = "rc_step.raw";
+    let Value::F(ui) = eval(f, 0, "eye(v(out), 10u)") else { panic!() };
+    assert_eq!(ui.len(), 2);
+    // v(in) is a clean 100 kHz square: every edge sits at the same phase of a 5 us clock.
+    close(num(f, "eyeWidth(v(in), 5u) + jitter(v(in), 5u)"), 5e-6, 1e-9);
+    assert!(num(f, "jitter(v(in), 5u)") < 20e-9);
+    close(num(f, "eyeHeight(v(in), 5u, 1u)"), 1.0, 1e-6);
+}
+
+#[test]
+fn digital_bus_and_checks() {
+    let f = "rc_step.raw";
+    assert_eq!(num(f, "value(digital(v(in)), 3u)"), 1.0);
+    assert_eq!(num(f, "value(bus(v(in), v(in)), 3u)"), 3.0);
+    assert_eq!(num(f, "value(bus(v(in), v(in)), 8u)"), 0.0);
+    assert_eq!(num(f, "monotonic(v(out))"), 0.0);
+    assert_eq!(num(f, "monotonic(clip(v(out), 1.1u, 5.9u))"), 1.0);
+    assert_eq!(num(f, "inBounds(v(out), 0, 1)"), 1.0);
+    assert_eq!(num(f, "inBounds(v(out), 0, 0.5)"), 0.0);
+    assert_eq!(num(f, "inBounds(v(out), v(out) - 1m, v(out) + 1m)"), 1.0);
+    assert_eq!(num(f, "maxDev(v(out), v(out))"), 0.0);
+    let Value::W(w) = eval(f, 0, "xy(v(in), v(out))") else { panic!() };
+    assert!(w.x.iter().all(|v| (-1e-9..=1.0 + 1e-9).contains(v)), "x of xy() is v(in)");
+}
+
+#[test]
+fn statistics_across_runs() {
+    let f = "family.raw";
+    let Value::F(r) = eval(f, 0, "ymax(v(out))") else { panic!() };
+    let v: Vec<f64> = r.iter().map(|(_, v)| if let Value::S(c) = v { c.re } else { panic!() }).collect();
+    let mean = v.iter().sum::<f64>() / 3.0;
+    close(num(f, "mean(ymax(v(out)))"), mean, 1e-12);
+    let sd = (v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / 2.0).sqrt();
+    close(num(f, "stddev(ymax(v(out)))"), sd, 1e-12);
+    close(num(f, "yield(ymax(v(out)), 0.95, 2)"), 200.0 / 3.0, 1e-12);
+    // A DC sweep family is plotted against its swept source.
+    let Value::W(w) = eval("dc_nested.raw", 0, "sweep(ymin(i(vd)))") else { panic!() };
+    assert_eq!((w.xname.as_str(), w.x.len()), ("v(g)", 5));
+    let Value::W(h) = eval(f, 0, "histogram(ymax(v(out)), 2)") else { panic!() };
+    assert_eq!(h.y.real_view().iter().fold(0.0f64, |a, &b| a.max(b)), 2.0);
+}
+
+#[test]
+fn infile_compares_two_runs() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    let data = [Dataset::load(&dir.join("rc_step.raw")).unwrap(), Dataset::load(&dir.join("family.raw")).unwrap()];
+    let defs = HashMap::new();
+    let ctx = Ctx { data: &data, file: 0, plot: 0, defs: &defs };
+    let Value::S(c) = ctx.eval_str("ymax(abs(v(out) - infile('rc_step.raw', v(out))))").unwrap() else { panic!() };
+    assert_eq!(c.re, 0.0);
+    assert!(ctx.eval_str("infile(3, v(out))").is_err());
+}

@@ -286,6 +286,18 @@ pub fn parse(src: &str, is_func: &dyn Fn(&str) -> bool) -> Result<Expr> {
 }
 
 /// Split `name = expr` definitions. Returns `(Some(name), expr)` or `(None, src)`.
+/// A plain (possibly negative) SPICE number such as `1.8`, `-40` or `2.2u`.
+pub fn parse_number(s: &str) -> Option<f64> {
+    match parse(s, &|_| false).ok()? {
+        Expr::Num(v) => Some(v),
+        Expr::Neg(b) => match *b {
+            Expr::Num(v) => Some(-v),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 pub fn split_def(src: &str) -> (Option<&str>, &str) {
     if let Some((l, r)) = src.split_once('=') {
         let l = l.trim();

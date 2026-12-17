@@ -151,6 +151,7 @@ impl Ctx<'_> {
             Expr::Name(n) => self.resolve(n, depth, memo)?,
             Expr::Neg(a) => neg(self.eval(a, depth, memo)?)?,
             Expr::Bin(op, a, b) => binop(*op, self.eval(a, depth, memo)?, self.eval(b, depth, memo)?)?,
+            Expr::Call(f, args) if funcs::canonical(f) == "infile" => self.in_file(args, depth)?,
             Expr::Call(f, args) => {
                 let args = args.iter().map(|a| self.eval(a, depth, memo)).collect::<Result<Vec<_>>>()?;
                 funcs::call(f, args).map_err(|err| anyhow!("{f}(): {err}"))?
@@ -227,6 +228,23 @@ impl Ctx<'_> {
             }
         }
         bail!("{}", unknown_name(name, p))
+    }
+
+    /// infile('run2.raw' | n, expr): expr in another open file, same plot id.
+    fn in_file(&self, args: &[Expr], depth: usize) -> Result<Value> {
+        let [which, e] = args else { bail!("infile(): takes a file and an expression — infile('file.raw' | n, expr)") };
+        let f = match self.eval(which, depth, &Memo::default())? {
+            Value::Str(s) => self.find_file(&s)?,
+            Value::S(c) if c.re >= 1.0 && (c.re as usize) <= self.data.len() => c.re as usize - 1,
+            v => bail!("infile(): file must be a name in quotes or a number 1..{}, got {}", self.data.len(), match v {
+                Value::S(c) => crate::fmt::eng(c.re, ""),
+                v => v.kind().to_string(),
+            }),
+        };
+        let id = &self.data[self.file].plots[self.plot].id;
+        let plot = self.data[f].plot(id).ok_or_else(|| anyhow!("infile(): {} has no plot {id}", self.data[f].file_name()))?;
+        // Fresh memo: a definition means something else in the other file.
+        Ctx { file: f, plot, ..*self }.eval(e, depth, &Memo::default())
     }
 
     fn find_file(&self, name: &str) -> Result<usize> {
