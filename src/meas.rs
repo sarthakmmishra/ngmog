@@ -140,19 +140,27 @@ pub fn argminmax(y: &[f64]) -> Option<(usize, usize)> {
     Some((lo, hi))
 }
 
-/// Low and high levels: initial and final value would be wrong for a periodic
-/// signal, so the span extremes are used.
+/// Low and high levels of a periodic signal: its extremes.
 fn levels(y: &[f64]) -> (f64, f64) {
     let (lo, hi) = argminmax(y).unwrap_or((0, 0));
     (y[lo], y[hi])
 }
 
-/// First rise (or fall) time between lo% and hi% of the swing.
+/// Low and high levels of an edge: the initial and final values when the wave
+/// steps between them (so overshoot and ringing don't move the 10/90% points),
+/// else the extremes (periodic signal that starts and ends at the same level).
+pub fn step_levels(y: &[f64]) -> (f64, f64) {
+    let (lo, hi) = levels(y);
+    let (a, b) = (y[0], y[y.len() - 1]);
+    if (b - a).abs() > 0.3 * (hi - lo) { (a.min(b), a.max(b)) } else { (lo, hi) }
+}
+
+/// First rise (or fall) time between lo% and hi% of the swing (`step_levels`).
 pub fn edge_time(x: &[f64], y: &[f64], lo_pct: f64, hi_pct: f64, rising: bool) -> Option<f64> {
     if y.is_empty() {
         return None;
     }
-    let (lo, hi) = levels(y);
+    let (lo, hi) = step_levels(y);
     let l1 = lo + (hi - lo) * lo_pct / 100.0;
     let l2 = lo + (hi - lo) * hi_pct / 100.0;
     let (first, second, e) = if rising { (l1, l2, Edge::Rise) } else { (l2, l1, Edge::Fall) };
@@ -199,21 +207,38 @@ pub fn overshoot(y: &[f64]) -> Option<f64> {
     Some(100.0 * peak.max(0.0) / step.abs())
 }
 
-/// Time after which y stays within tol% of the step around the final value.
-pub fn settling_time(x: &[f64], y: &[f64], tol_pct: f64) -> Option<f64> {
-    let (&y0, &y1) = (y.first()?, y.last()?);
+/// Time from `t0` until y stays within tol% of the step (from y(t0) to the
+/// final value) around the final value. The final value is the last sample, so
+/// a wave still moving in the last 5% of the window counts as not settled.
+pub fn settling_time(x: &[f64], y: &[f64], tol_pct: f64, t0: f64) -> Result<f64, &'static str> {
+    let n = x.len().min(y.len());
+    if n < 2 {
+        return Err("needs at least 2 points");
+    }
+    let (x, y) = (&x[..n], &y[..n]);
+    let start = x.partition_point(|&v| v < t0);
+    if start >= n - 1 {
+        return Err("start time is past the end of the waveform");
+    }
+    let (y0, y1) = (value_at(x, y, t0), y[n - 1]);
+    let (lo, hi) = levels(&y[start..]);
+    if (y1 - y0).abs() <= 0.01 * (hi - lo) || hi == lo {
+        return Err("no step: the start and final values are equal (clip() to one edge)");
+    }
     let band = (y1 - y0).abs() * tol_pct / 100.0;
-    let last_out = y.iter().rposition(|&v| (v - y1).abs() > band);
-    Some(match last_out {
-        None => x[0],
-        Some(i) if i + 1 < x.len() => {
+    let t = match y[start..].iter().rposition(|&v| (v - y1).abs() > band).map(|i| i + start) {
+        None => x[start],
+        Some(i) => {
             // Interpolate where it re-enters the band.
             let target = if y[i] > y1 { y1 + band } else { y1 - band };
             let (a, b) = (y[i] - target, y[i + 1] - target);
             if a == b { x[i + 1] } else { x[i] + (x[i + 1] - x[i]) * a / (a - b) }
         }
-        Some(_) => return None,
-    })
+    };
+    if t > x[n - 1] - 0.05 * (x[n - 1] - t0) {
+        return Err("does not settle before the end of the simulation");
+    }
+    Ok(t - t0)
 }
 
 /// Unwrapped phase in degrees, continuous across the whole sweep.
@@ -262,6 +287,19 @@ mod tests {
         let y = [0.0, 0.0, 0.0, 1.0, 2.0];
         assert!(deriv(&x, &y).iter().all(|v| v.is_finite()));
         assert_eq!(argminmax(&[f64::NAN, 1.0, -1.0]), Some((2, 1)));
+    }
+
+    #[test]
+    fn edges_use_final_value() {
+        // Step 0 -> 1 with 50% overshoot: 10..90% of the step, not of 0..1.5.
+        let x = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let y = [0.0, 0.0, 1.0, 1.5, 1.0, 1.0, 1.0];
+        assert!((edge_time(&x, &y, 10.0, 90.0, true).unwrap() - 0.8).abs() < 1e-12);
+        assert!((settling_time(&x, &y, 2.0, 0.0).unwrap() - 3.96).abs() < 1e-12);
+        assert!((settling_time(&x, &y, 2.0, 1.0).unwrap() - 2.96).abs() < 1e-12);
+        // Still moving at the end, and a pulse with no net step.
+        assert!(settling_time(&x[..4], &y[..4], 2.0, 0.0).is_err());
+        assert!(settling_time(&x, &[0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0], 2.0, 0.0).is_err());
     }
 
     #[test]

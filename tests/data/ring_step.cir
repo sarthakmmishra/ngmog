@@ -1,0 +1,9 @@
+* Underdamped RLC step (zeta = 0.1): rise/settling with ~73% overshoot
+V1 in 0 PULSE(0 1 1u 1n 1n 1 2)
+R1 in a 20
+L1 a out 10u
+C1 out 0 1n
+.tran 1n 20u
+.meas tran trise TRIG v(out) VAL=0.1 RISE=1 TARG v(out) VAL=0.9 RISE=1
+.meas tran vmax MAX v(out)
+.end

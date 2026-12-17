@@ -1,0 +1,8 @@
+* Polynomial distortion: y = x + 0.1 x^2 + 0.05 x^3, x = 1 V 1 kHz sine.
+* THD = sqrt(0.05^2 + 0.0125^2) / 1.0375 = 4.968 %. Record is 10.3 periods.
+V1 in 0 SIN(0 1 1k)
+B1 out 0 V = v(in) + 0.1*v(in)^2 + 0.05*v(in)^3
+R1 out 0 1k
+.tran 1u 10.3m 0 1u
+.four 1k v(out)
+.end

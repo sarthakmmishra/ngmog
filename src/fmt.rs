@@ -1,4 +1,6 @@
-//! Engineering-notation number formatting (1.5k, 2.2u).
+//! Engineering-notation number formatting (1.5k, 2.2u). Mega is written `Meg`,
+//! because SPICE (and the calculator) read `M` as milli: every printed number
+//! must parse back to the same value.
 
 /// 4 significant digits with an SI prefix, e.g. `eng(2.2e-6, "s") == "2.2us"`.
 pub fn eng(v: f64, unit: &str) -> String {
@@ -12,9 +14,10 @@ pub fn eng_digits(v: f64, unit: &str, digits: usize) -> String {
     if !v.is_finite() {
         return format!("{v}{unit}");
     }
-    const P: [(&str, i32); 13] = [
+    // No P/E: SPICE reads P as pico. Beyond tera, plain exponent notation.
+    const P: [(&str, i32); 11] = [
         ("a", -18), ("f", -15), ("p", -12), ("n", -9), ("u", -6), ("m", -3), ("", 0),
-        ("k", 3), ("M", 6), ("G", 9), ("T", 12), ("P", 15), ("E", 18),
+        ("k", 3), ("Meg", 6), ("G", 9), ("T", 12),
     ];
     let e = (v.abs().log10().floor() as i32).div_euclid(3) * 3;
     let Some(&(p, e)) = P.iter().find(|&&(_, pe)| pe == e) else {
@@ -40,5 +43,15 @@ mod tests {
         assert_eq!(eng(-0.5, "V"), "-500mV");
         assert_eq!(eng(1.0, ""), "1");
         assert_eq!(eng(123456.0, ""), "123.5k");
+        assert_eq!(eng(2.5e6, "Hz"), "2.5MegHz");
+    }
+
+    #[test]
+    fn round_trips_through_the_parser() {
+        use crate::expr::parse::{Expr, parse};
+        for v in [1.2454e6, 3.3e-3, 4.7e-12, 9.99e9, 1.0, 12.5e3, 2e15, 3e-20] {
+            let Ok(Expr::Num(p)) = parse(&eng_digits(v, "", 6), &|_| false) else { panic!("{v}") };
+            assert!((p - v).abs() <= 1e-5 * v.abs(), "{v} -> {} -> {p}", eng_digits(v, "", 6));
+        }
     }
 }

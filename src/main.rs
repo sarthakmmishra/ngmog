@@ -64,27 +64,49 @@ fn info(args: &[String]) -> Result<()> {
 
 fn calc(args: &[String]) -> Result<()> {
     let mut it = args.iter();
-    let Some(path) = it.next() else { bail!("{USAGE}") };
-    let d = Dataset::load(&PathBuf::from(path))?;
-    let (mut plot, mut csv, mut exprs) = (0, false, vec![]);
+    let (mut path, mut plot_id, mut csv, mut exprs) = (None, None, false, vec![]);
     while let Some(a) = it.next() {
         match a.as_str() {
-            "-p" => {
-                let id = it.next().map(String::as_str).unwrap_or("");
-                plot = d.plot(id).ok_or_else(|| anyhow::anyhow!("no plot '{id}'"))?;
-            }
+            "-p" => plot_id = Some(it.next().map(String::as_str).unwrap_or("")),
             "--csv" => csv = true,
+            p if path.is_none() => path = Some(p),
             e => exprs.push(e),
         }
     }
+    let Some(path) = path else { bail!("{USAGE}") };
+    let d = Dataset::load(&PathBuf::from(path))?;
+    let plot = match plot_id {
+        None => 0,
+        Some(id) => d.plot(id).ok_or_else(|| {
+            let ids: Vec<&str> = d.plots.iter().map(|p| p.id.as_str()).collect();
+            anyhow::anyhow!("no plot '{id}'; this file has {}", ids.join(", "))
+        })?,
+    };
+    if exprs.is_empty() {
+        bail!("no expressions given\n{USAGE}");
+    }
     let data = [d];
-    let defs = HashMap::new();
-    let ctx = Ctx { data: &data, file: 0, plot, defs: &defs };
-    for e in exprs {
-        let v = ctx.eval_str(e)?;
+    let mut defs = HashMap::new();
+    let mut failed = 0;
+    // Each expression is reported on its own; `name = expr` defines a name for the ones after it.
+    for src in exprs {
+        let (name, e) = ngmog::expr::parse::split_def(src);
+        let r = Ctx { data: &data, file: 0, plot, defs: &defs }.eval_str(e);
+        let v = match r {
+            Ok(v) => v,
+            Err(err) => {
+                let shown: String = src.chars().take(80).collect();
+                eprintln!("{shown}{}: error: {err:#}", if shown.len() < src.len() { "..." } else { "" });
+                failed += 1;
+                continue;
+            }
+        };
+        if let Some(n) = name {
+            defs.insert(n.to_ascii_lowercase(), e.to_string());
+        }
         if csv && v.is_wave() {
             for (label, w) in v.curves() {
-                println!("# {e} {label}");
+                println!("# {src} {label}");
                 for i in 0..w.len() {
                     let y = w.y.get(i);
                     if w.y.is_complex() {
@@ -95,10 +117,13 @@ fn calc(args: &[String]) -> Result<()> {
                 }
             }
         } else if let Value::F(_) = v {
-            println!("{e} =\n{v}");
+            println!("{src} =\n{v}");
         } else {
-            println!("{e} = {v}");
+            println!("{src} = {v}");
         }
+    }
+    if failed > 0 {
+        bail!("{failed} expression{} failed", if failed == 1 { "" } else { "s" });
     }
     Ok(())
 }

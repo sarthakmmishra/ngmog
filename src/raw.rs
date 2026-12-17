@@ -51,7 +51,8 @@ pub fn read_file(path: &std::path::Path) -> Result<Vec<RawPlot>> {
 }
 
 /// Parse every plot in a raw file. A data block cut short (simulation still
-/// writing) yields the whole points that are present.
+/// writing) yields the whole points that are present, and a header cut short
+/// after complete plots is ignored.
 pub fn parse(bytes: &[u8]) -> Result<Vec<RawPlot>> {
     let mut plots = Vec::new();
     let mut pos = 0;
@@ -65,7 +66,11 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<RawPlot>> {
         if pos >= bytes.len() {
             break;
         }
-        let (plot, next) = parse_one(bytes, pos, &mut title, &mut date)?;
+        let (plot, next) = match parse_one(bytes, pos, &mut title, &mut date) {
+            // The next header is still being written.
+            Err(_) if !plots.is_empty() && !has_data_marker(&bytes[pos..]) => break,
+            r => r?,
+        };
         let done = plot.1;
         plots.push(plot.0);
         pos = next;
@@ -77,6 +82,10 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<RawPlot>> {
         bail!("no plots in file");
     }
     Ok(plots)
+}
+
+fn has_data_marker(b: &[u8]) -> bool {
+    b.split(|&c| c == b'\n').any(|l| l.starts_with(b"Binary:") || l.starts_with(b"Values:"))
 }
 
 fn looks_like_header(b: &[u8]) -> bool {
@@ -184,10 +193,12 @@ fn parse_one(
         pos += np * stride;
     } else {
         // "<idx>\t<v0>\n\t<v1>\n..." ; complex values are "re,im".
-        let mut re: Vec<Vec<f64>> = vec![Vec::with_capacity(n_points); n_vars];
-        let mut im: Vec<Vec<f64>> = if complex { vec![Vec::with_capacity(n_points); n_vars] } else { vec![] };
+        // "No. Points" is untrusted: never reserve more than the bytes left could hold.
+        let cap = n_points.min((bytes.len() - pos) / (2 * n_vars));
+        let mut re: Vec<Vec<f64>> = vec![Vec::with_capacity(cap); n_vars];
+        let mut im: Vec<Vec<f64>> = if complex { vec![Vec::with_capacity(cap); n_vars] } else { vec![] };
         let mut tokens_read = 0usize;
-        let total = n_points * n_vars;
+        let total = n_points.saturating_mul(n_vars);
         while tokens_read < total && pos < bytes.len() {
             let (line, next) = line_at(bytes, pos);
             let t = line.trim();

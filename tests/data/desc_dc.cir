@@ -1,0 +1,9 @@
+* Descending DC sweep into a divider: v(out) = v(in)/2
+V1 in 0 0
+R1 in out 1k
+R2 out 0 1k
+.dc V1 5 0 -0.5
+.meas dc vout25 FIND v(out) AT=2.5
+.meas dc vout12 FIND v(out) AT=1.2
+.print dc v(out)
+.end

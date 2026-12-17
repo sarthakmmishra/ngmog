@@ -1,0 +1,10 @@
+* Peaking 2nd-order low-pass (Q = 3.16, ~10 dB peak at 5 kHz)
+V1 in 0 DC 0 AC 1
+R1 in a 100
+L1 a out 10m
+C1 out 0 100n
+.ac dec 100 10 10meg
+.meas ac f3 WHEN vdb(out)=-3.0103 FALL=1
+.meas ac gpk MAX vdb(out)
+.print ac vdb(out)
+.end

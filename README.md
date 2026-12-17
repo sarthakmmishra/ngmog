@@ -72,10 +72,27 @@ under *Definitions*; `name =` deletes it.
 
 - Names: `v(out)`, `i(vdd)`, `v(a,b)`, bare node names, `v1#branch`, `"odd name"`,
   another plot `ac1:v(out)`, another file `"run2.raw:tran1:v(out)"`.
-- Numbers take SPICE suffixes: `2.2u`, `10meg`, `1k`. Phase is in degrees.
-- Waves on different grids are interpolated onto the union of their samples.
-- On a sweep family every function applies per run; scalar results print per run.
+- Numbers take SPICE suffixes: `2.2u`, `10meg`, `1k`. As in SPICE, `M` is milli, so
+  results print mega as `Meg` and every printed number can be pasted back.
+  Phase is in degrees.
+- Waves on different grids are interpolated onto the union of their samples. Waves
+  over different sweeps (time and frequency) are not combined.
+- On a sweep family every function applies per run; scalar results print per run. A
+  run where a measurement fails (no crossing, ...) gives `NaN` and the others still count.
+  Runs of a `foreach`/`alter` loop are named by a vector that is constant per run
+  (`v(vdd)=1.8`) when there is one.
 - Measurements are time-weighted on the exact samples, matching ngspice `.meas`.
+- Descending sweeps (`.dc V1 5 0 -0.5`) are stored ascending.
+- Results that would be silently wrong are errors instead: `value()` outside the data,
+  real-only measures on complex AC data (take `mag()`/`db20()` first), margins of an
+  inverted loop gain, `fallTime(w, 90, 10)`, a settling time at the very end of the run.
+
+Edge measures (`riseTime fallTime slewRate`) use the initial and final values as the
+0/100% levels, so overshoot does not move them (a periodic signal uses its extremes).
+`bandwidth(w)` is the low-pass −3.01 dB corner relative to the lowest-frequency gain;
+`bandwidth(w, 3, 'high')` and `bandwidth(w, 3, 'band')` measure the other kinds.
+`settlingTime(w, 2, 1u)` is the time from 1 µs until w stays within 2% of its final value.
+`thd(w, f0)` uses the last whole periods of f0 in w, so the record need not be trimmed.
 
 Functions (see *Help ▸ Calculator functions* in the app):
 
@@ -96,8 +113,15 @@ cross(v(out), 0.5, 1, 'rise') - cross(v(in), 0.5, 1, 'rise')
 delay(v(clk), v(q))
 riseTime(clip(v(out), 1u, 3u), 10, 90)
 db20(fft(clip(v(out), 10u, 20u)))
-thd(clip(v(out), 10u, 20u), 1meg)
+thd(v(out), 1meg)
 p = v(vdd) * -i(vdd)
+```
+
+On the command line each expression is reported on its own (a failing one doesn't stop
+the rest), and `name = expr` works there too:
+
+```
+ngmog calc tran.raw 'p = v(vdd) * -i(vdd)' 'avg(p)' 'ymax(p)'
 ```
 
 ## Sessions

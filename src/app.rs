@@ -646,7 +646,9 @@ impl App {
         for (si, strip) in self.strips.iter_mut().enumerate() {
             for (ti, t) in strip.traces.iter_mut().enumerate() {
                 let saved = s.trace_files.get(si).and_then(|v| v.get(ti)).copied().unwrap_or(0);
-                t.file = file_map.get(saved).copied().flatten().unwrap_or(0);
+                // A file that is gone leaves the trace unbound ("file not open"),
+                // never silently bound to another file's vector of the same name.
+                t.file = file_map.get(saved).copied().flatten().unwrap_or(usize::MAX);
             }
         }
         if self.strips.is_empty() {
@@ -1606,8 +1608,9 @@ impl App {
                             Some(MKind::V { x: view(&views, s).from_px(p.x, rects[s]), dom })
                         }
                         Some(MKind::H { strip, .. }) if strip < ns => Some(MKind::H { strip, y: yvs[strip].from_px(p.y, rects[strip]) }),
-                        Some(MKind::P { trace, member, .. }) => self.curve_of(trace, member).map(|(s, _, c)| {
-                            let x = view(&views, s).from_px(p.x, rects[s]).clamp(c.x[0], c.x[c.x.len() - 1]);
+                        Some(MKind::P { trace, member, .. }) => self.curve_of(trace, member).filter(|c| !c.2.x.is_empty()).map(|(s, _, c)| {
+                            let (a, b) = (c.x[0], c.x[c.x.len() - 1]);
+                            let x = view(&views, s).from_px(p.x, rects[s]).max(a.min(b)).min(a.max(b));
                             MKind::P { trace, member, x }
                         }),
                         _ => None,

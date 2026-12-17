@@ -149,6 +149,8 @@ fn lex(src: &str, is_func: &dyn Fn(&str) -> bool) -> Result<Vec<Tok>> {
 struct P {
     t: Vec<Tok>,
     i: usize,
+    /// Recursion depth; bounded so `((((...` cannot overflow the stack.
+    depth: usize,
 }
 
 impl P {
@@ -164,6 +166,16 @@ impl P {
         }
     }
     fn expr(&mut self, min_bp: u8) -> Result<Expr> {
+        self.depth += 1;
+        if self.depth > 200 {
+            bail!("expression nests too deeply");
+        }
+        let r = self.expr_inner(min_bp);
+        self.depth -= 1;
+        r
+    }
+
+    fn expr_inner(&mut self, min_bp: u8) -> Result<Expr> {
         let mut lhs = match self.t.get(self.i).cloned() {
             Some(Tok::Num(v)) => {
                 self.i += 1;
@@ -236,7 +248,11 @@ impl P {
 
 pub fn parse(src: &str, is_func: &dyn Fn(&str) -> bool) -> Result<Expr> {
     let t = lex(src, is_func)?;
-    let mut p = P { t, i: 0 };
+    // Long operator chains build deep trees that are evaluated recursively.
+    if t.len() > 10_000 {
+        bail!("expression too long");
+    }
+    let mut p = P { t, i: 0, depth: 0 };
     let e = p.expr(0)?;
     if p.i != p.t.len() {
         bail!("unexpected {:?}", p.t[p.i]);
@@ -305,6 +321,8 @@ mod tests {
         );
         assert!(parse("1 +", &|_| false).is_err());
         assert!(parse("(1", &|_| false).is_err());
+        assert!(parse(&"(".repeat(5_000), &|_| false).is_err());
+        assert!(parse(&"-".repeat(5_000), &|_| false).is_err());
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Expression values and evaluation against loaded datasets.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -110,34 +111,38 @@ pub struct Ctx<'a> {
     pub defs: &'a HashMap<String, String>,
 }
 
+/// Definitions already evaluated during one `eval_str`, so a definition used
+/// many times (or by a chain of others) is computed once.
+type Memo = RefCell<HashMap<String, Value>>;
+
 impl Ctx<'_> {
     pub fn eval_str(&self, src: &str) -> Result<Value> {
-        self.eval_depth(src, 0)
+        self.eval_depth(src, 0, &Memo::default())
     }
 
-    fn eval_depth(&self, src: &str, depth: usize) -> Result<Value> {
+    fn eval_depth(&self, src: &str, depth: usize, memo: &Memo) -> Result<Value> {
         if depth > 32 {
             bail!("definitions nest too deep (recursive?)");
         }
         let e = parse(src, &funcs::is_func)?;
-        self.eval(&e, depth)
+        self.eval(&e, depth, memo)
     }
 
-    fn eval(&self, e: &Expr, depth: usize) -> Result<Value> {
+    fn eval(&self, e: &Expr, depth: usize, memo: &Memo) -> Result<Value> {
         Ok(match e {
             Expr::Num(v) => Value::real(*v),
             Expr::Str(s) => Value::Str(s.clone()),
-            Expr::Name(n) => self.resolve(n, depth)?,
-            Expr::Neg(a) => neg(self.eval(a, depth)?)?,
-            Expr::Bin(op, a, b) => binop(*op, self.eval(a, depth)?, self.eval(b, depth)?)?,
+            Expr::Name(n) => self.resolve(n, depth, memo)?,
+            Expr::Neg(a) => neg(self.eval(a, depth, memo)?)?,
+            Expr::Bin(op, a, b) => binop(*op, self.eval(a, depth, memo)?, self.eval(b, depth, memo)?)?,
             Expr::Call(f, args) => {
-                let args = args.iter().map(|a| self.eval(a, depth)).collect::<Result<Vec<_>>>()?;
+                let args = args.iter().map(|a| self.eval(a, depth, memo)).collect::<Result<Vec<_>>>()?;
                 funcs::call(f, args).map_err(|err| anyhow!("{f}(): {err}"))?
             }
         })
     }
 
-    fn resolve(&self, name: &str, depth: usize) -> Result<Value> {
+    fn resolve(&self, name: &str, depth: usize, memo: &Memo) -> Result<Value> {
         let head_end = name.find('(').unwrap_or(name.len());
         let parts: Vec<&str> = name[..head_end].split(':').collect();
         let tail_start = name[..head_end].rfind(':').map_or(0, |i| i + 1);
@@ -167,13 +172,19 @@ impl Ctx<'_> {
         {
             let qual = &name[..tail_start];
             let inner = inner.strip_suffix(')').unwrap_or(inner);
-            let arg = self.resolve(&format!("{qual}{inner}"), depth)?;
+            let arg = self.resolve(&format!("{qual}{inner}"), depth, memo)?;
             return funcs::call(&f.to_ascii_lowercase(), vec![arg]);
         }
+        let key = vec_name.to_ascii_lowercase();
         if parts.len() == 1
-            && let Some(src) = self.defs.get(&vec_name.to_ascii_lowercase())
+            && let Some(src) = self.defs.get(&key)
         {
-            return self.eval_depth(src, depth + 1);
+            if let Some(v) = memo.borrow().get(&key) {
+                return Ok(v.clone());
+            }
+            let v = self.eval_depth(src, depth + 1, memo)?;
+            memo.borrow_mut().insert(key, v.clone());
+            return Ok(v);
         }
         let d = self.data.get(file).ok_or_else(|| anyhow!("no file loaded"))?;
         let p = d.plots.get(plot).ok_or_else(|| anyhow!("no such plot"))?;
@@ -211,6 +222,8 @@ impl Ctx<'_> {
 }
 
 /// Apply `f` to each member of a family, pairing families member by member.
+/// A member that fails (e.g. one corner never crosses a level) becomes NaN, so
+/// the other members still count; if every member fails, the first error is returned.
 pub fn broadcast(args: Vec<Value>, f: &dyn Fn(Vec<Value>) -> Result<Value>) -> Result<Value> {
     let fam = args.iter().find_map(|a| if let Value::F(v) = a { Some(v) } else { None });
     let Some(fam) = fam else { return f(args) };
@@ -233,10 +246,13 @@ pub fn broadcast(args: Vec<Value>, f: &dyn Fn(Vec<Value>) -> Result<Value>) -> R
                     o => o.clone(),
                 })
                 .collect();
-            Ok((l.clone(), broadcast(ak, f)?))
+            (l.clone(), broadcast(ak, f))
         })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(Value::F(out))
+        .collect::<Vec<_>>();
+    if out.iter().all(|(_, r)| r.is_err()) {
+        return Err(out.into_iter().next().map(|(_, r)| r.unwrap_err()).unwrap_or_else(|| anyhow!("empty family")));
+    }
+    Ok(Value::F(out.into_iter().map(|(l, r)| (l, r.unwrap_or(Value::real(f64::NAN)))).collect()))
 }
 
 fn neg(a: Value) -> Result<Value> {
@@ -309,6 +325,9 @@ pub fn align(a: &Wave, b: &Wave) -> Result<(Arc<[f64]>, Y, Y)> {
     let (na, nb) = (a.len(), b.len());
     if na == 0 || nb == 0 {
         bail!("empty waveform");
+    }
+    if !a.xname.eq_ignore_ascii_case(&b.xname) {
+        bail!("cannot combine a waveform over {} with one over {}", a.xname, b.xname);
     }
     let lo = a.x[0].max(b.x[0]);
     let hi = a.x[na - 1].min(b.x[nb - 1]);

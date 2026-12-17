@@ -86,3 +86,26 @@ fn extra_points_beyond_header_count() {
     assert_eq!(plots.len(), 1);
     assert_eq!(plots[0].n_points(), 2038);
 }
+
+#[test]
+fn hostile_headers_do_not_crash() {
+    let ascii = |points: &str| {
+        format!("Title: t\nDate: d\nPlotname: Transient Analysis\nFlags: real\nNo. Variables: 2\nNo. Points: {points}\nVariables:\n\t0\ttime\ttime\n\t1\tv(out)\tvoltage\nValues:\n0\t0\n\t1\n")
+    };
+    for n in ["1000000000000", "18446744073709551615"] {
+        let p = ngmog::raw::parse(ascii(n).as_bytes()).unwrap();
+        assert_eq!(p[0].n_points(), 1);
+    }
+    // A later plot whose header is still being written: keep the complete ones.
+    let bytes = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/multi.raw")).unwrap();
+    let cut = bytes.windows(9).rposition(|w| w == b"Plotname:").unwrap() + 20;
+    let p = ngmog::raw::parse(&bytes[..cut]).unwrap();
+    assert_eq!(p.len(), 2);
+}
+
+#[test]
+fn descending_sweep_stored_ascending() {
+    let d = load("desc_dc.raw");
+    let x = &d.plots[0].members[0].x;
+    assert_eq!((x[0], x[x.len() - 1]), (0.0, 5.0));
+}
