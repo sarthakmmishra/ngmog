@@ -2,7 +2,7 @@
 
 A waveform viewer and calculator for ngspice raw files, written in Rust (egui).
 
-![AC analysis in three strips (dB, phase, current) with vertical, horizontal and A/B delta markers](docs/ac-markers.png)
+![AC analysis in three strips (dB, phase, current) with vertical, horizontal and point markers and their difference](docs/ac-markers.png)
 
 ![Transient analysis: a small file is plotted on open, voltages and currents in separate strips](docs/transient.png)
 
@@ -51,11 +51,11 @@ the raw file. A strip takes one unit: plotting a current into a strip of voltage
 starts a new strip. Raw and netlist files can be dropped on the window.
 
 The icon bar under the menus holds open/reload, the netlist and Run, the signals
-panel and drawer toggles, fit / zoom back / new strip / new tab, the marker tools,
-and CSV/PNG export. *File ▸ Save plot as SVG* writes the strips as vectors;
-*View ▸ Light theme* is for slides and printing.
+panel and drawer toggles, fit / zoom back, the marker tools, settings and help.
+New strip, new tab and CSV/PNG export are in the menus. *File ▸ Save plot as SVG* writes the strips as vectors;
+*View ▸ Settings* (the gear icon) has a light theme for slides and printing, the interface size, the trace width and whether a reload keeps the previous run. They are saved in `~/.config/ngmog/settings.json`.
 
-**Tabs.** ctrl-T (or the ⊞ icon) opens another viewer tab with its own strips,
+**Tabs.** ctrl-T (or *View ▸ New tab*) opens another viewer tab with its own strips,
 markers and zoom; tabs appear above the plot once there are two. Double-click a tab
 to rename it, right-click to duplicate or close, ctrl-PgUp/PgDn to switch.
 
@@ -73,6 +73,10 @@ to rename it, right-click to duplicate or close, ctrl-PgUp/PgDn to switch.
 | click trace or legend, Del | select, remove |
 | N | new strip |
 
+Zoom and pan stay on the data: X never goes past the first and last sample, and a
+zoomed Y stays within the strip's data range. Zooming Y all the way out returns the
+strip to auto-scale, which follows the visible data.
+
 ## Markers
 
 Press a key over the plot, or pick a marker tool in the icon bar and click
@@ -83,8 +87,10 @@ Press a key over the plot, or pick a marker tool in the icon bar and click
 | V | vertical marker: value of every trace in its strips |
 | H | horizontal marker: every crossing of that level |
 | M / shift-M | point marker on the nearest (or selected) trace / at its visible peak |
-| A, B | reference and delta point markers: Δx, Δy, slope (per decade on log axes) |
-| drag | move a marker (point markers slide along their trace) |
+| click | select a marker: its window sets name, exact position and colour |
+| ctrl-click another | difference from the selected marker: Δx, Δy, slope (per decade on log axes) |
+| drag, arrow keys | move a marker (point markers slide along their trace; arrows step one sample) |
+| Del | delete the selected marker |
 | D / shift-D | delete the marker under the pointer / all markers |
 
 The *Markers* tab of the drawer lists every reading; **Copy table** puts it on the clipboard as TSV.

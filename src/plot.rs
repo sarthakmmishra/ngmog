@@ -32,6 +32,15 @@ impl Curve {
     fn n(&self) -> usize {
         self.x.len().min(self.y.len())
     }
+    /// (min, max) of finite x (positive only on a log axis). Cheap when sorted.
+    pub fn x_range(&self) -> Option<(f64, f64)> {
+        let ok = |x: &&f64| x.is_finite() && (!self.log_x || **x > 0.0);
+        if self.sorted {
+            Some((*self.x.iter().find(ok)?, *self.x.iter().rev().find(ok)?))
+        } else {
+            self.x.iter().filter(ok).fold(None, |r, &x| Some(r.map_or((x, x), |(a, b): (f64, f64)| (a.min(x), b.max(x)))))
+        }
+    }
     pub fn y_at(&self, x: f64) -> f64 {
         if !self.sorted {
             return f64::NAN;
@@ -135,11 +144,31 @@ impl XView {
         self.x0 = self.inv(c + (a - c) * factor);
         self.x1 = self.inv(c + (b - c) * factor);
     }
+    /// Keep the view inside [lo, hi]: never wider, and slid back in at the ends.
+    pub fn clamp(&mut self, lo: f64, hi: f64) {
+        match clamp_span(self.t(self.x0), self.t(self.x1), self.t(lo), self.t(hi)) {
+            None => (self.x0, self.x1) = (lo, hi),
+            Some((a, b)) => (self.x0, self.x1) = (self.inv(a), self.inv(b)),
+        }
+    }
     pub fn pan_px(&mut self, dpx: f32, r: Rect) {
         let (a, b) = (self.t(self.x0), self.t(self.x1));
         let d = (b - a) * (dpx / r.width()) as f64;
         self.x0 = self.inv(a - d);
         self.x1 = self.inv(b - d);
+    }
+}
+
+/// [a, b] slid inside [l, h]; None when it is at least as wide (then all of [l, h] shows).
+pub fn clamp_span(a: f64, b: f64, l: f64, h: f64) -> Option<(f64, f64)> {
+    if b - a >= (h - l) * (1.0 - 1e-9) {
+        None
+    } else if a < l {
+        Some((l, b + (l - a)))
+    } else if b > h {
+        Some((a - (b - h), h))
+    } else {
+        Some((a, b))
     }
 }
 
@@ -406,6 +435,20 @@ pub fn shade(c: Color32, k: usize, n: usize) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clamp_stays_inside_data() {
+        assert_eq!(clamp_span(-2.0, 3.0, 0.0, 10.0), Some((0.0, 5.0)));
+        assert_eq!(clamp_span(8.0, 12.0, 0.0, 10.0), Some((6.0, 10.0)));
+        assert_eq!(clamp_span(2.0, 4.0, 0.0, 10.0), Some((2.0, 4.0)));
+        assert_eq!(clamp_span(-5.0, 20.0, 0.0, 10.0), None);
+        let mut v = XView { x0: 1.0, x1: 1e6, log: true };
+        v.clamp(10.0, 1e5);
+        assert_eq!((v.x0, v.x1), (10.0, 1e5));
+        let mut v = XView { x0: 1.0, x1: 100.0, log: true };
+        v.clamp(10.0, 1e5);
+        assert!((v.x0 - 10.0).abs() < 1e-9 && (v.x1 - 1000.0).abs() < 1e-6);
+    }
 
     #[test]
     fn ticks() {

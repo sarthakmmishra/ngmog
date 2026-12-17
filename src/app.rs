@@ -13,7 +13,7 @@ use notify::Watcher;
 use serde::{Deserialize, Serialize};
 
 use crate::data::Dataset;
-use crate::expr::parse::{Expr, parse, split_def};
+use crate::expr::parse::{Expr, parse, parse_number, split_def};
 use crate::expr::{Ctx, Value, funcs, units};
 use crate::fmt::eng;
 use crate::meas;
@@ -105,6 +105,9 @@ pub struct Marker {
     pub id: u64,
     pub name: String,
     pub kind: MKind,
+    /// Own colour; None follows the theme.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<[u8; 3]>,
 }
 
 /// One viewer tab: its own strips, markers and zoom.
@@ -157,8 +160,6 @@ enum Tool {
     V,
     H,
     P,
-    A,
-    B,
 }
 
 impl Tool {
@@ -167,8 +168,6 @@ impl Tool {
             Tool::V => "a vertical marker",
             Tool::H => "a horizontal marker",
             Tool::P => "a point marker",
-            Tool::A => "point marker A",
-            Tool::B => "point marker B",
         }
     }
 }
@@ -192,6 +191,45 @@ struct Hover {
     strip: usize,
     x: f64,
     y: f64,
+}
+
+/// Preferences kept between sessions in ~/.config/ngmog/settings.json.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Settings {
+    light: bool,
+    /// UI zoom: text, icons and panels together (ctrl +/- also changes it).
+    scale: f32,
+    /// Trace line width in points.
+    line: f32,
+    /// Keep the curves from before a reload, faintly, for comparison.
+    ghosts: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { light: false, scale: 1.0, line: 1.4, ghosts: true }
+    }
+}
+
+impl Settings {
+    fn path() -> Option<PathBuf> {
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+        Some(base.join("ngmog").join("settings.json"))
+    }
+
+    fn load() -> Settings {
+        Settings::path().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    fn save(&self) -> anyhow::Result<()> {
+        let p = Settings::path().ok_or_else(|| anyhow::anyhow!("no HOME"))?;
+        std::fs::create_dir_all(p.parent().unwrap())?;
+        std::fs::write(p, serde_json::to_vec_pretty(self)?)?;
+        Ok(())
+    }
 }
 
 pub struct App {
@@ -260,9 +298,14 @@ pub struct App {
     member_hits: Vec<(Rect, u64, usize)>,
     /// Trace whose statistics window is open.
     stats: Option<u64>,
-    /// Keep the curves from before a reload, faintly, for comparison.
-    ghosts: bool,
-    light: bool,
+    cfg: Settings,
+    show_settings: bool,
+    /// Marker picked by a click: highlighted, edited in its window, moved by arrow keys.
+    sel_marker: Option<u64>,
+    /// Difference readout between two markers: (from, to).
+    delta: Option<(u64, u64)>,
+    /// The saved UI size was applied once; later differences come from ctrl +/-.
+    scale_applied: bool,
     /// Files loading on background threads: (path, is a reload, result).
     loading: Vec<(PathBuf, bool, Receiver<anyhow::Result<Dataset>>)>,
     /// The session file next to the first raw file was looked for already.
@@ -387,8 +430,11 @@ impl App {
             run_opened_drawer: false,
             member_hits: vec![],
             stats: None,
-            ghosts: true,
-            light: false,
+            cfg: Settings::load(),
+            show_settings: false,
+            sel_marker: None,
+            delta: None,
+            scale_applied: false,
             loading: vec![],
             session_tried: false,
             run_cancel: None,
@@ -486,12 +532,18 @@ impl App {
         self.data.iter().position(|d| same_file(&d.path, &p))
     }
 
-    /// Set the view up for the screenshot example: --light, --measures, --stats
+    /// Set the view up for the screenshot example: --light, --measures, --settings, --marker, --delta (last two markers), --stats
     /// (of the first trace), --svg=path.
     pub fn shot_option(&mut self, o: &str) {
         match o {
-            "--light" => self.light = true,
+            "--light" => self.cfg.light = true,
             "--measures" => (self.drawer, self.tab) = (true, Tab::Measures),
+            "--settings" => self.show_settings = true,
+            "--marker" => self.sel_marker = self.markers.first().map(|m| m.id),
+            "--delta" => {
+                let ids: Vec<u64> = self.markers.iter().rev().take(2).map(|m| m.id).collect();
+                self.delta = (ids.len() == 2).then(|| (ids[1], ids[0]));
+            }
             "--stats" => self.stats = self.strips.iter().flat_map(|s| &s.traces).next().map(|t| t.id),
             o if o.starts_with("--svg=") => self.svg_out = Some(PathBuf::from(&o[6..])),
             _ => {}
@@ -588,7 +640,7 @@ impl App {
     }
 
     fn finish_reload(&mut self, i: usize, d: Dataset) {
-        if self.ghosts {
+        if self.cfg.ghosts {
             // Keep what the traces showed, faintly, to compare against the new run.
             let pages = self.pages.iter_mut().flat_map(|p| &mut p.strips);
             for t in self.strips.iter_mut().chain(pages).flat_map(|s| &mut s.traces).filter(|t| t.file == i) {
@@ -660,7 +712,7 @@ impl App {
 
     /// A strip of logic lanes: every trace is digital() or bus().
     fn th(&self) -> &'static Theme {
-        if self.light { &LIGHT } else { &DARK }
+        if self.cfg.light { &LIGHT } else { &DARK }
     }
 
     fn strip_digital(&self, s: usize) -> bool {
@@ -849,6 +901,38 @@ impl App {
         self.strips.get(s).and_then(|s| s.traces.iter().find(|t| !t.xname.is_empty())).map(|t| t.xname.to_ascii_lowercase()).unwrap_or_default()
     }
 
+    /// Move the selected marker by pixels: V and H along their axis, a point
+    /// marker to the next or previous sample of its curve.
+    fn nudge_marker(&mut self, dx: f32, dy: f32) {
+        let Some(i) = self.sel_marker.and_then(|id| self.markers.iter().position(|m| m.id == id)) else { return };
+        let new = match self.markers[i].kind.clone() {
+            MKind::V { x, dom } => {
+                let Some((s, r)) = (0..self.strips.len()).find(|&s| self.dom(s) == dom).and_then(|s| Some((s, *self.plot_rects.get(s)?))) else { return };
+                let Some(xv) = self.xview(s) else { return };
+                MKind::V { x: xv.from_px(xv.to_px(x, r) + dx, r), dom }
+            }
+            MKind::H { strip, y } => {
+                let Some(r) = self.plot_rects.get(strip).copied() else { return };
+                let yv = self.yview(strip);
+                MKind::H { strip, y: yv.from_px(yv.to_px(y, r) + dy, r) }
+            }
+            MKind::P { trace, member, x } => {
+                let Some((_, _, c)) = self.curve_of(trace, member) else { return };
+                let n = dx.abs() as usize;
+                let x = if dx > 0.0 {
+                    c.x.iter().copied().filter(|&v| v > x * (1.0 + 1e-12) + 1e-300).nth(n.saturating_sub(1)).or(c.x.last().copied())
+                } else if dx < 0.0 {
+                    c.x.iter().rev().copied().filter(|&v| v < x * (1.0 - 1e-12) - 1e-300).nth(n.saturating_sub(1)).or(c.x.first().copied())
+                } else {
+                    Some(x)
+                };
+                let Some(x) = x else { return };
+                MKind::P { trace, member, x }
+            }
+        };
+        self.markers[i].kind = new;
+    }
+
     fn xview(&self, s: usize) -> Option<XView> {
         self.xv.get(&self.dom(s)).copied()
     }
@@ -865,24 +949,43 @@ impl App {
     }
 
     fn fit_dom(&mut self, dom: &str) {
+        if let Some(v) = self.x_extent(dom) {
+            self.xv.insert(dom.to_string(), v);
+        }
+    }
+
+    /// The whole x range of the curves in this domain: what "fit" shows and the
+    /// limit for zoom and pan.
+    fn x_extent(&self, dom: &str) -> Option<XView> {
         let curves: Vec<&Curve> = (0..self.strips.len())
             .filter(|&s| self.dom(s) == dom)
             .flat_map(|s| &self.strips[s].traces)
             .flat_map(|t| &t.curves)
             .collect();
         let log = curves.first().is_some_and(|c| c.log_x);
-        let mut r: Option<(f64, f64)> = None;
-        for c in curves {
-            for &x in c.x.iter() {
-                if x.is_finite() && (!log || x > 0.0) {
-                    r = Some(r.map_or((x, x), |(a, b)| (a.min(x), b.max(x))));
-                }
+        let (a, b) = curves.iter().filter_map(|c| c.x_range()).reduce(|(a, b), (c, d)| (a.min(c), b.max(d)))?;
+        let (a, b) = if a == b { (a - 0.5_f64.max(a.abs() * 0.1), b + 0.5_f64.max(b.abs() * 0.1)) } else { (a, b) };
+        let (a, b) = if log && a <= 0.0 { (b * 1e-3, b) } else { (a, b) };
+        Some(XView { x0: a, x1: b, log })
+    }
+
+    /// Zoom and pan stay on the data: X within its extent, a manual Y within the
+    /// strip's whole data range. Zooming Y out to all of it goes back to auto Y.
+    fn clamp_views(&mut self) {
+        let doms: Vec<String> = self.xv.keys().cloned().collect();
+        for d in doms {
+            if let Some(e) = self.x_extent(&d)
+                && let Some(v) = self.xv.get_mut(&d)
+                && v.log == e.log
+            {
+                v.clamp(e.x0, e.x1);
             }
         }
-        if let Some((a, b)) = r {
-            let (a, b) = if a == b { (a - 0.5_f64.max(a.abs() * 0.1), b + 0.5_f64.max(b.abs() * 0.1)) } else { (a, b) };
-            let (a, b) = if log && a <= 0.0 { (b * 1e-3, b) } else { (a, b) };
-            self.xv.insert(dom.to_string(), XView { x0: a, x1: b, log });
+        for s in 0..self.strips.len() {
+            if let Some((a, b)) = self.strips[s].y_manual {
+                let auto = self.y_fit(s, self.x_extent(&self.dom(s)));
+                self.strips[s].y_manual = plot::clamp_span(a, b, auto.y0, auto.y1);
+            }
         }
     }
 
@@ -1213,20 +1316,12 @@ impl App {
 
     fn new_marker(&mut self, prefix: &str, kind: MKind) {
         let n = (1..).find(|k| !self.markers.iter().any(|m| m.name == format!("{prefix}{k}"))).unwrap();
-        self.markers.push(Marker { id: self.next_id, name: format!("{prefix}{n}"), kind });
+        self.markers.push(Marker { id: self.next_id, name: format!("{prefix}{n}"), kind, color: None });
+        self.sel_marker = Some(self.next_id);
         self.next_id += 1;
         self.tab = Tab::Markers;
     }
 
-    fn set_named_marker(&mut self, name: &str, kind: MKind) {
-        if let Some(m) = self.markers.iter_mut().find(|m| m.name == name) {
-            m.kind = kind;
-        } else {
-            self.markers.push(Marker { id: self.next_id, name: name.into(), kind });
-            self.next_id += 1;
-        }
-        self.tab = Tab::Markers;
-    }
 
     /// Nearest curve to a screen point within a strip: (trace id, member, distance px).
     fn nearest_curve(&self, strip: usize, p: Pos2, r: Rect, yv: &YView) -> Option<(u64, usize, f32)> {
@@ -1257,11 +1352,21 @@ impl App {
     }
 
     fn yview(&self, strip: usize) -> YView {
-        let s = &self.strips[strip];
-        if let Some((a, b)) = s.y_manual {
-            return YView { y0: a, y1: b };
+        match self.strips[strip].y_manual {
+            Some((a, b)) => YView { y0: a, y1: b },
+            None => self.y_auto(strip),
         }
-        let Some(xv) = self.xview(strip) else { return YView { y0: -1.0, y1: 1.0 } };
+    }
+
+    /// Y range that fits the visible data of a strip.
+    fn y_auto(&self, strip: usize) -> YView {
+        self.y_fit(strip, self.xview(strip))
+    }
+
+    /// Y range that fits a strip's shown runs over the x range `xv`.
+    fn y_fit(&self, strip: usize, xv: Option<XView>) -> YView {
+        let s = &self.strips[strip];
+        let Some(xv) = xv else { return YView { y0: -1.0, y1: 1.0 } };
         let (x0, x1) = (xv.x0.min(xv.x1), xv.x0.max(xv.x1));
         let mut r: Option<(f64, f64)> = None;
         let visible = s.traces.iter().flat_map(|t| t.curves.iter().enumerate().filter(|(m, _)| !t.hidden.contains(m)).map(|(_, c)| c));
@@ -1313,7 +1418,7 @@ impl App {
     }
 
     /// Rows for the marker table: [marker, trace, x, y].
-    fn marker_rows(&self) -> Vec<[String; 4]> {
+    fn marker_rows(&self) -> Vec<(u64, [String; 4])> {
         let mut rows = vec![];
         for m in &self.markers {
             match m.kind {
@@ -1322,7 +1427,7 @@ impl App {
                     let ts = (0..self.strips.len()).filter(|&s| self.dom(s) == *dom).flat_map(|s| &self.strips[s].traces);
                     for t in ts {
                         for c in &t.curves {
-                            rows.push([m.name.clone(), trace_label(t, c), eng(x, unit), eng(c.y_at(x), &t.unit)]);
+                            rows.push((m.id, [m.name.clone(), trace_label(t, c), eng(x, unit), eng(c.y_at(x), &t.unit)]));
                         }
                     }
                 }
@@ -1331,46 +1436,73 @@ impl App {
                     for t in self.strips.get(strip).map_or(&[][..], |s| &s.traces[..]) {
                         for c in &t.curves {
                             for xc in crate::meas::crossings(&c.x, &c.y, y, crate::meas::Edge::Either) {
-                                rows.push([m.name.clone(), trace_label(t, c), eng(xc, unit), eng(y, &t.unit)]);
+                                rows.push((m.id, [m.name.clone(), trace_label(t, c), eng(xc, unit), eng(y, &t.unit)]));
                             }
                         }
                     }
                 }
                 MKind::P { trace, member, x } => {
                     if let Some((_, t, c)) = self.curve_of(trace, member) {
-                        rows.push([m.name.clone(), trace_label(t, c), eng(x, x_unit(&t.xname)), eng(c.y_at(x), &t.unit)]);
+                        rows.push((m.id, [m.name.clone(), trace_label(t, c), eng(x, x_unit(&t.xname)), eng(c.y_at(x), &t.unit)]));
                     }
                 }
             }
         }
-        if let Some(d) = self.delta_text() {
-            rows.push(["A→B".into(), String::new(), d.0, d.1]);
+        if let Some((name, dx, dy)) = self.delta_text() {
+            rows.push((0, [name, String::new(), dx, dy]));
         }
         rows
     }
 
     /// (dx text, dy/slope text) between point markers A and B.
-    fn delta_text(&self) -> Option<(String, String)> {
-        let get = |n: &str| {
-            self.markers.iter().find(|m| m.name == n).and_then(|m| match m.kind {
-                MKind::P { trace, member, x } => self.curve_of(trace, member).map(|(s, t, c)| (x, c.y_at(x), t.xname.clone(), s, t.unit.clone())),
-                _ => None,
-            })
-        };
-        let (a, b) = (get("A")?, get("B")?);
+    /// Where a marker sits: (x, y, x domain, y unit, strip). V has no y, H no x.
+    fn marker_pos(&self, id: u64) -> Option<(Option<f64>, Option<f64>, String, String, usize)> {
+        let m = self.markers.iter().find(|m| m.id == id)?;
+        Some(match &m.kind {
+            MKind::V { x, dom } => {
+                let s = (0..self.strips.len()).find(|&s| self.dom(s) == *dom).unwrap_or(0);
+                (Some(*x), None, dom.clone(), String::new(), s)
+            }
+            MKind::H { strip, y } => (None, Some(*y), self.dom(*strip), self.strip_unit(*strip), *strip),
+            MKind::P { trace, member, x } => {
+                let (s, t, c) = self.curve_of(*trace, *member)?;
+                (Some(*x), Some(c.y_at(*x)), self.dom(s), t.unit.clone(), s)
+            }
+        })
+    }
+
+    /// The difference readout: ("M1→M2", x text, y text). Only axes both markers have.
+    fn delta_text(&self) -> Option<(String, String, String)> {
+        let (from, to) = self.delta?;
+        let name = |id| self.markers.iter().find(|m| m.id == id).map(|m| m.name.clone());
+        let (a, b) = (self.marker_pos(from)?, self.marker_pos(to)?);
         let unit = x_unit(&a.2);
-        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-        let yu = if a.4 == b.4 { a.4.as_str() } else { "" };
-        let log = self.xview(a.3).is_some_and(|v| v.log);
-        let slope = if log && a.0 > 0.0 && b.0 > 0.0 {
-            format!("{}/dec", eng(dy / (b.0 / a.0).log10(), yu))
-        } else {
-            format!("{}/{}", eng(dy / dx, yu), if unit.is_empty() { "x" } else { unit })
+        let same_dom = a.2 == b.2;
+        let dx = a.0.zip(b.0).filter(|_| same_dom).map(|(xa, xb)| (xa, xb, xb - xa));
+        let yu = if a.3 == b.3 { a.3.as_str() } else { "" };
+        let dy = a.1.zip(b.1).map(|(ya, yb)| yb - ya);
+        let xt = match dx {
+            Some((_, _, d)) if unit == "s" => format!("Δx={}  1/Δx={}", eng(d, unit), eng(1.0 / d, "Hz")),
+            Some((_, _, d)) => format!("Δx={}", eng(d, unit)),
+            None => String::new(),
         };
-        Some((
-            if unit == "s" { format!("Δx={}  1/Δx={}", eng(dx, unit), eng(1.0 / dx, "Hz")) } else { format!("Δx={}", eng(dx, unit)) },
-            format!("Δy={}  slope={slope}", eng(dy, yu)),
-        ))
+        let yt = match (dy, dx) {
+            (Some(d), Some((xa, xb, ddx))) => {
+                let log = self.xview(a.4).is_some_and(|v| v.log);
+                let slope = if log && xa > 0.0 && xb > 0.0 {
+                    format!("{}/dec", eng(d / (xb / xa).log10(), yu))
+                } else {
+                    format!("{}/{}", eng(d / ddx, yu), if unit.is_empty() { "x" } else { unit })
+                };
+                format!("Δy={}  slope={slope}", eng(d, yu))
+            }
+            (Some(d), None) => format!("Δy={}", eng(d, yu)),
+            (None, _) => String::new(),
+        };
+        if xt.is_empty() && yt.is_empty() {
+            return None; // e.g. a vertical and a horizontal marker: no common axis
+        }
+        Some((format!("{}→{}", name(from)?, name(to)?), xt, yt))
     }
 }
 
@@ -1452,7 +1584,8 @@ const KEYS: &[(&str, &str)] = &[
     ("V", "vertical marker at pointer (reads every trace)"),
     ("H", "horizontal marker at pointer (reads every crossing)"),
     ("M  /  shift-M", "point marker on nearest trace  /  at its visible peak"),
-    ("A  /  B", "reference / delta point markers (Δx, Δy, slope)"),
+    ("click a marker", "select it: edit window, arrow keys move it, Del deletes"),
+    ("ctrl-click a marker", "difference from the selected one (Δx, Δy, slope)"),
     ("drag a marker", "move it"),
     ("D  /  shift-D", "delete marker under pointer  /  all markers"),
     ("Del", "remove selected trace"),
@@ -1470,10 +1603,20 @@ const KEYS: &[(&str, &str)] = &[
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        if ctx.global_style().visuals.dark_mode == self.light {
-            ctx.set_visuals(if self.light { egui::Visuals::light() } else { egui::Visuals::dark() });
-            plot::LIGHT.store(self.light, std::sync::atomic::Ordering::Relaxed);
+        if ctx.global_style().visuals.dark_mode == self.cfg.light {
+            ctx.set_visuals(if self.cfg.light { egui::Visuals::light() } else { egui::Visuals::dark() });
+            plot::LIGHT.store(self.cfg.light, std::sync::atomic::Ordering::Relaxed);
         }
+        // ctrl +/- zooms the UI too; keep it as the saved size.
+        if (ctx.zoom_factor() - self.cfg.scale).abs() > 1e-3 {
+            if self.scale_applied {
+                self.cfg.scale = ctx.zoom_factor();
+                let _ = self.cfg.save();
+            } else {
+                ctx.set_zoom_factor(self.cfg.scale);
+            }
+        }
+        self.scale_applied = true;
         self.poll();
         if self.run_rx.is_some() || !self.pending_reload.is_empty() || !self.loading.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(200));
@@ -1525,6 +1668,7 @@ impl eframe::App for App {
 impl App {
     fn top_bar(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         egui::Panel::top("menu").show(ui, |ui| {
+            ui.spacing_mut().interact_size.y = TOOL.y; // row as tall as the toolbar icons
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("File", |ui| {
                     if ui.button("Open raw file…   ctrl-O").clicked() {
@@ -1565,9 +1709,13 @@ impl App {
                     }
                 });
                 ui.menu_button("View", |ui| {
+                    if ui.button(format!("{}  Settings…", icon::GEAR)).clicked() {
+                        self.show_settings = true;
+                        ui.close();
+                    }
+                    ui.separator();
                     ui.checkbox(&mut self.show_signals, "Signals panel   ctrl-B");
                     ui.checkbox(&mut self.drawer, "Results / markers / log drawer   ctrl-J");
-                    ui.checkbox(&mut self.light, "Light theme");
                     let mut on = self.listen_on;
                     if ui.checkbox(&mut on, "Listen for xschem (127.0.0.1:2020)").changed() {
                         if on {
@@ -1575,9 +1723,6 @@ impl App {
                         } else {
                             self.listen_on = false;
                         }
-                    }
-                    if ui.checkbox(&mut self.ghosts, "Keep previous run faintly after reload").changed() && !self.ghosts {
-                        self.clear_ghosts();
                     }
                     if ui.button("Clear previous run").clicked() {
                         self.clear_ghosts();
@@ -1643,93 +1788,65 @@ impl App {
 
     /// The icon row: the things used every few seconds, so they are one click away.
     fn toolbar(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        ui.spacing_mut().item_spacing.x = 2.0;
-        let ib = |ui: &mut Ui, glyph: &str, tip: &str, on: bool| {
-            ui.add(egui::Button::selectable(on, RichText::new(glyph).size(16.0))).on_hover_text(tip)
+        ui.spacing_mut().item_spacing.x = 3.0;
+        let gap = |ui: &mut Ui| {
+            ui.add_space(3.0);
+            ui.separator();
+            ui.add_space(3.0);
         };
-        let gap = |ui: &mut Ui| ui.add_space(8.0);
-        if ib(ui, icon::FOLDER_OPEN, "Open raw file (ctrl-O)", false).clicked() {
+        if tool_btn(ui, icon::FOLDER_OPEN, "Open raw file (ctrl-O)", false, true, None).clicked() {
             self.open_dialog();
         }
-        if ui.add_enabled(!self.data.is_empty(), egui::Button::new(RichText::new(icon::ARROW_CLOCKWISE).size(16.0)))
-            .on_hover_text("Reload all files (ctrl-R)")
-            .clicked()
-        {
+        if tool_btn(ui, icon::ARROW_CLOCKWISE, "Reload all files (ctrl-R)", false, !self.data.is_empty(), None).clicked() {
             (0..self.data.len()).for_each(|i| self.reload(i));
         }
         gap(ui);
-        ui.add(TextEdit::singleline(&mut self.netlist).desired_width(150.0).hint_text("netlist.cir"))
+        ui.add(TextEdit::singleline(&mut self.netlist).desired_width(160.0).min_size(egui::vec2(0.0, TOOL.y)).align(Align2::LEFT_CENTER).hint_text("netlist.cir"))
             .on_hover_text(if self.netlist.is_empty() { "Netlist to run with ngspice" } else { &self.netlist });
-        if ib(ui, icon::DOTS_THREE, "Choose netlist…", false).clicked() {
+        if tool_btn(ui, icon::DOTS_THREE, "Choose netlist…", false, true, None).clicked() {
             self.pick_netlist();
         }
-        let running = self.run_rx.is_some();
-        if running {
-            if ui.button(RichText::new(icon::STOP).size(16.0).color(Color32::from_rgb(235, 110, 110))).on_hover_text("Stop ngspice").clicked()
+        if self.run_rx.is_some() {
+            if tool_btn(ui, icon::STOP, "Stop ngspice", false, true, Some(Color32::from_rgb(235, 110, 110))).clicked()
                 && let Some(c) = &self.run_cancel
             {
                 c.cancel();
             }
-        } else if ui
-            .add_enabled(!self.netlist.trim().is_empty(), egui::Button::new(RichText::new(icon::PLAY).size(16.0).color(Color32::from_rgb(120, 210, 120))))
-            .on_hover_text("Run ngspice (F5)")
-            .clicked()
-        {
+        } else if tool_btn(ui, icon::PLAY, "Run ngspice (F5)", false, !self.netlist.trim().is_empty(), Some(Color32::from_rgb(110, 200, 110))).clicked() {
             self.start_run(PathBuf::from(self.netlist.trim()), ctx);
         }
         gap(ui);
-        if ib(ui, icon::SIDEBAR_SIMPLE, "Signals panel (ctrl-B)", self.show_signals).clicked() {
+        if tool_btn(ui, icon::SIDEBAR_SIMPLE, "Signals panel (ctrl-B)", self.show_signals, true, None).clicked() {
             self.show_signals = !self.show_signals;
         }
-        if ib(ui, icon::SQUARE_HALF_BOTTOM, "Results / markers / log drawer (ctrl-J)", self.drawer).clicked() {
+        if tool_btn(ui, icon::SQUARE_HALF_BOTTOM, "Results / markers / log drawer (ctrl-J)", self.drawer, true, None).clicked() {
             self.drawer = !self.drawer;
         }
         gap(ui);
-        if ib(ui, icon::CORNERS_OUT, "Fit all (F)", false).clicked() {
+        if tool_btn(ui, icon::CORNERS_OUT, "Fit all (F)", false, true, None).clicked() {
             self.fit();
         }
-        if ui.add_enabled(!self.zoom_hist.is_empty(), egui::Button::new(RichText::new(icon::ARROW_U_UP_LEFT).size(16.0)))
-            .on_hover_text("Zoom back (Backspace)")
-            .clicked()
-        {
+        if tool_btn(ui, icon::ARROW_U_UP_LEFT, "Zoom back (Backspace)", false, !self.zoom_hist.is_empty(), None).clicked() {
             self.zoom_back();
-        }
-        if ib(ui, icon::ROWS_PLUS_BOTTOM, "New strip (N)", false).clicked() {
-            self.new_strip();
-        }
-        if ib(ui, icon::PLUS_SQUARE, "New tab (ctrl-T)", false).clicked() {
-            self.new_page(None);
         }
         gap(ui);
         for (tool, glyph, tip) in [
             (Tool::V, icon::LINE_VERTICAL, "Vertical marker (V): reads every trace at x"),
             (Tool::H, icon::LINE_SEGMENT, "Horizontal marker (H): reads every crossing"),
             (Tool::P, icon::CROSSHAIR, "Point marker on a trace (M)"),
-            (Tool::A, "A", "Reference marker A (A)"),
-            (Tool::B, "B", "Delta marker B (B): Δx, Δy, slope to A"),
         ] {
-            if ib(ui, glyph, tip, self.place == Some(tool)).clicked() {
+            if tool_btn(ui, glyph, tip, self.place == Some(tool), true, None).clicked() {
                 self.place = if self.place == Some(tool) { None } else { Some(tool) };
             }
         }
-        if ui.add_enabled(!self.markers.is_empty(), egui::Button::new(RichText::new(icon::BROOM).size(16.0)))
-            .on_hover_text("Clear markers (shift-D)")
-            .clicked()
-        {
+        if tool_btn(ui, icon::BROOM, "Clear markers (shift-D)", false, !self.markers.is_empty(), None).clicked() {
             self.markers.clear();
         }
         gap(ui);
-        if ib(ui, icon::FILE_CSV, "Export visible traces as CSV", false).clicked() {
-            self.export_csv();
+        if tool_btn(ui, icon::GEAR, "Settings", self.show_settings, true, None).clicked() {
+            self.show_settings = !self.show_settings;
         }
-        if ib(ui, icon::IMAGE, "Save window as PNG", false).clicked() {
-            self.export_png(ctx);
-        }
-        gap(ui);
-        if ib(ui, icon::FUNCTION, "Calculator functions", self.show_funcs).clicked() {
-            self.show_funcs = !self.show_funcs;
-        }
-        if ib(ui, icon::QUESTION, "Keys and mouse (F1)", self.show_help).clicked() {
+        if tool_btn(ui, icon::QUESTION, "Keys and mouse (F1)", self.show_help, true, None).clicked() {
             self.show_help = !self.show_help;
         }
     }
@@ -2283,11 +2400,160 @@ impl App {
         }
     }
 
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        let before = self.cfg.clone();
+        let mut open = self.show_settings;
+        egui::Window::new("Settings").open(&mut open).resizable(false).show(ctx, |ui| {
+            egui::Grid::new("settings").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
+                ui.label("Theme");
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.cfg.light, false, format!("{} Dark", icon::MOON));
+                    ui.selectable_value(&mut self.cfg.light, true, format!("{} Light", icon::SUN));
+                });
+                ui.end_row();
+                ui.label("Interface size");
+                ui.add(egui::Slider::new(&mut self.cfg.scale, 0.75..=2.0).step_by(0.05).custom_formatter(|v, _| format!("{:.0} %", v * 100.0)))
+                    .on_hover_text("Text, icons and panels. ctrl + / ctrl - also change it.");
+                ui.end_row();
+                ui.label("Trace width");
+                ui.add(egui::Slider::new(&mut self.cfg.line, 0.5..=4.0).step_by(0.1).suffix(" px"));
+                ui.end_row();
+                ui.label("After a reload");
+                ui.checkbox(&mut self.cfg.ghosts, "keep the previous run, faintly");
+                ui.end_row();
+            });
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("Defaults").clicked() {
+                    self.cfg = Settings::default();
+                }
+                ui.label(RichText::new("Saved in ~/.config/ngmog").small().weak());
+            });
+        });
+        self.show_settings = open;
+        if self.cfg != before {
+            if self.cfg.scale != before.scale {
+                ctx.set_zoom_factor(self.cfg.scale);
+            }
+            if before.ghosts && !self.cfg.ghosts {
+                self.clear_ghosts();
+            }
+            if let Err(e) = self.cfg.save() {
+                self.status = format!("Settings not saved: {e:#}");
+            }
+        }
+    }
+
+    /// The selected marker: name, exact position, colour.
+    fn marker_window(&mut self, ctx: &egui::Context) {
+        let Some(i) = self.sel_marker.and_then(|id| self.markers.iter().position(|m| m.id == id)) else {
+            self.sel_marker = None;
+            return;
+        };
+        // What the position means, its unit, a drag speed and (point markers) the y read there.
+        let (what, unit, span, info) = match &self.markers[i].kind {
+            MKind::V { dom, .. } => {
+                let s = (0..self.strips.len()).find(|&s| self.dom(s) == *dom);
+                ("x", x_unit(dom).to_string(), s.and_then(|s| self.xview(s)).map_or(1.0, |v| v.x1 - v.x0), String::new())
+            }
+            MKind::H { strip, .. } => {
+                let yv = self.yview(*strip);
+                ("y", self.strip_unit(*strip), yv.y1 - yv.y0, String::new())
+            }
+            MKind::P { trace, member, x } => match self.curve_of(*trace, *member) {
+                Some((s, t, c)) => (
+                    "x",
+                    x_unit(&t.xname).to_string(),
+                    self.xview(s).map_or(1.0, |v| v.x1 - v.x0),
+                    format!("{}   y = {}", trace_label(t, c), eng(c.y_at(*x), &t.unit)),
+                ),
+                None => ("x", String::new(), 1.0, String::new()),
+            },
+        };
+        let default = self.th().marker;
+        let id = self.markers[i].id;
+        let others: Vec<(u64, String)> = self.markers.iter().filter(|m| m.id != id).map(|m| (m.id, m.name.clone())).collect();
+        let mut delta_to = self.delta.filter(|d| d.0 == id).map(|d| d.1);
+        let delta_was = delta_to;
+        let pos = self.plot_rects.first().map(|r| r.right_top() + vec2(-250.0, 8.0));
+        let mut open = true;
+        let mut delete = false;
+        let m = &mut self.markers[i];
+        let mut w = egui::Window::new(format!("Marker {}", m.name)).id(egui::Id::unique("marker_edit")).open(&mut open).resizable(false).collapsible(false);
+        if let Some(p) = pos {
+            w = w.default_pos(p);
+        }
+        w.show(ctx, |ui| {
+            egui::Grid::new("marker_edit_grid").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                ui.label("Name");
+                ui.add(TextEdit::singleline(&mut m.name).desired_width(120.0));
+                ui.end_row();
+                ui.label(what);
+                let v = match &mut m.kind {
+                    MKind::V { x, .. } | MKind::P { x, .. } => x,
+                    MKind::H { y, .. } => y,
+                };
+                let u = unit.clone();
+                ui.add(
+                    egui::DragValue::new(v)
+                        .speed((span.abs() / 400.0).max(f64::MIN_POSITIVE))
+                        .custom_formatter(move |v, _| eng(v, &u))
+                        .custom_parser(|t| {
+                            let t = t.trim().trim_end_matches(unit.as_str()).trim().replace('µ', "u");
+                            parse_number(&t)
+                        }),
+                )
+                .on_hover_text("Drag, or click and type a value such as 1.5u");
+                ui.end_row();
+                if !info.is_empty() {
+                    ui.label("on");
+                    ui.label(RichText::new(&info).monospace());
+                    ui.end_row();
+                }
+                ui.label("Colour");
+                ui.horizontal(|ui| {
+                    let mut c = m.color.map_or(default, |[r, g, b]| Color32::from_rgb(r, g, b));
+                    if ui.color_edit_button_srgba(&mut c).changed() {
+                        m.color = Some([c.r(), c.g(), c.b()]);
+                    }
+                    if m.color.is_some() && ui.small_button("theme").clicked() {
+                        m.color = None;
+                    }
+                });
+                ui.end_row();
+                if !others.is_empty() {
+                    ui.label("Difference to");
+                    let shown = delta_to.and_then(|d| others.iter().find(|o| o.0 == d)).map_or("none", |o| o.1.as_str());
+                    egui::ComboBox::from_id_salt("delta_to").selected_text(shown).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut delta_to, None, "none");
+                        for (oid, n) in &others {
+                            ui.selectable_value(&mut delta_to, Some(*oid), n);
+                        }
+                    });
+                    ui.end_row();
+                }
+            });
+            ui.label(RichText::new("arrows move · ctrl-click another: difference").small().weak());
+            if ui.button(format!("{}  Delete", icon::TRASH)).clicked() {
+                delete = true;
+            }
+        });
+        if delta_to != delta_was {
+            self.delta = delta_to.map(|t| (id, t));
+        }
+        if delete {
+            self.markers.retain(|m| m.id != id);
+        }
+        if delete || !open {
+            self.sel_marker = None;
+        }
+    }
+
     fn markers_ui(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("V vertical · H horizontal · M point · A/B delta · D delete · drag to move").small());
+            ui.label(RichText::new("V vertical · H horizontal · M point · click selects · ctrl-click another: difference · drag or arrows move · Del deletes").small());
             if ui.button("Copy table").clicked() {
-                let t: String = self.marker_rows().iter().map(|r| r.join("\t") + "\n").collect();
+                let t: String = self.marker_rows().iter().map(|r| r.1.join("\t") + "\n").collect();
                 ui.ctx().copy_text(format!("marker\ttrace\tx\ty\n{t}"));
             }
             if ui.button("Clear markers").clicked() {
@@ -2301,8 +2567,12 @@ impl App {
                     ui.label(RichText::new(h).strong());
                 }
                 ui.end_row();
-                for r in rows {
-                    for c in r {
+                for (id, r) in rows {
+                    let [name, rest @ ..] = r;
+                    if ui.selectable_label(id != 0 && self.sel_marker == Some(id), RichText::new(name).monospace()).clicked() && id != 0 {
+                        self.sel_marker = Some(id);
+                    }
+                    for c in rest {
                         ui.label(RichText::new(c).monospace());
                     }
                     ui.end_row();
@@ -2312,6 +2582,8 @@ impl App {
     }
 
     fn windows(&mut self, ctx: &egui::Context) {
+        self.settings_window(ctx);
+        self.marker_window(ctx);
         egui::Window::new("Keys and mouse").open(&mut self.show_help).resizable(false).show(ctx, |ui| {
             egui::Grid::new("keys").striped(true).show(ui, |ui| {
                 for (k, v) in KEYS {
@@ -2421,8 +2693,8 @@ impl App {
         }
         let (keys, m) = ctx.input(|i| {
             let k: Vec<Key> = [
-                Key::V, Key::H, Key::M, Key::A, Key::B, Key::D, Key::F, Key::N, Key::E, Key::R, Key::Delete, Key::Backspace, Key::F1, Key::F5,
-                Key::Escape,
+                Key::V, Key::H, Key::M, Key::D, Key::F, Key::N, Key::E, Key::R, Key::Delete, Key::Backspace, Key::F1, Key::F5,
+                Key::Escape, Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown,
             ]
             .into_iter()
             .filter(|k| i.key_pressed(*k))
@@ -2442,12 +2714,25 @@ impl App {
                 Key::Escape => {
                     self.box_start = None;
                     self.selected = None;
+                    self.sel_marker = None;
                     self.place = None;
                 }
                 Key::Delete => {
-                    if let Some(id) = self.selected {
+                    if let Some(id) = self.sel_marker.take() {
+                        self.markers.retain(|m| m.id != id);
+                    } else if let Some(id) = self.selected {
                         self.remove_trace(id);
                     }
+                }
+                Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown => {
+                    let step = if m.shift { 10.0 } else { 1.0 };
+                    let (dx, dy) = match k {
+                        Key::ArrowLeft => (-step, 0.0),
+                        Key::ArrowRight => (step, 0.0),
+                        Key::ArrowUp => (0.0, -step),
+                        _ => (0.0, step),
+                    };
+                    self.nudge_marker(dx, dy);
                 }
                 Key::D if m.shift => self.markers.clear(),
                 Key::D => {
@@ -2455,12 +2740,10 @@ impl App {
                         self.markers.retain(|m| m.id != id);
                     }
                 }
-                Key::V | Key::H | Key::M | Key::A | Key::B => {
+                Key::V | Key::H | Key::M => {
                     let tool = match k {
                         Key::V => Tool::V,
                         Key::H => Tool::H,
-                        Key::A => Tool::A,
-                        Key::B => Tool::B,
                         _ => Tool::P,
                     };
                     if let Some(h) = hover {
@@ -2508,11 +2791,7 @@ impl App {
             x = best.1;
         }
         let kind = MKind::P { trace, member, x };
-        match tool {
-            Tool::A => self.set_named_marker("A", kind),
-            Tool::B => self.set_named_marker("B", kind),
-            _ => self.new_marker("P", kind),
-        }
+        self.new_marker("P", kind);
     }
 
     /// Remember the zoom before a change, so "back" can restore it. Bursts (wheel,
@@ -2627,7 +2906,10 @@ impl App {
             let p = resp.interact_pointer_pos().unwrap_or_default();
             let start = p - resp.drag_delta();
             self.drag = match self.hit_marker(start, &rects, &yvs) {
-                Some(id) if resp.drag_started_by(PointerButton::Primary) => Some(Drag::Marker(id)),
+                Some(id) if resp.drag_started_by(PointerButton::Primary) => {
+                    self.sel_marker = Some(id);
+                    Some(Drag::Marker(id))
+                }
                 _ => Some(Drag::Pan),
             };
             if matches!(self.drag, Some(Drag::Pan)) {
@@ -2713,6 +2995,14 @@ impl App {
                 if !ui.input(|i| i.modifiers.shift) {
                     self.place = None; // shift-click keeps placing
                 }
+            } else if let Some(id) = self.hit_marker(p, &rects, &yvs) {
+                if ui.input(|i| i.modifiers.command)
+                    && let Some(from) = self.sel_marker.filter(|&f| f != id)
+                {
+                    self.delta = Some((from, id));
+                }
+                self.sel_marker = Some(id);
+                self.selected = None;
             } else if let Some(&(_, id, m)) = self.member_hits.iter().find(|(r, ..)| r.contains(p)) {
                 // Click a run in the legend to hide or show it.
                 if let Some(t) = self.strips.iter_mut().flat_map(|s| &mut s.traces).find(|t| t.id == id) {
@@ -2729,11 +3019,16 @@ impl App {
                 }
             } else if let Some(s) = strip_at(p) {
                 self.set_cur_strip(s);
+                self.sel_marker = None;
                 self.selected = self.nearest_curve(s, p, rects[s], &yvs[s]).filter(|c| c.2 < 8.0).map(|c| c.0);
             }
         }
         if self.place.is_some() && pointer.is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        } else if matches!(self.drag, Some(Drag::Marker(_))) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        } else if pointer.is_some_and(|p| self.hit_marker(p, &rects, &yvs).is_some()) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
         }
         // Reject degenerate views (zoomed past float precision, log through zero).
         for (k, v) in views.iter_mut() {
@@ -2745,6 +3040,7 @@ impl App {
         }
         self.xv = views;
         self.plot_menu(&resp, &rects, &yvs);
+        self.clamp_views();
         let yvs: Vec<YView> = (0..ns).map(|i| self.yview(i)).collect();
         let xvs: Vec<XView> = (0..ns).map(|s| view(&self.xv, s)).collect();
 
@@ -2759,7 +3055,7 @@ impl App {
                 painter.rect_stroke(*r, 0.0, Stroke::new(1.0, th.grid.gamma_multiply(1.6)), egui::StrokeKind::Inside);
                 let mut k = 0;
                 for t in &self.strips[s].traces {
-                    let w = if Some(t.id) == self.selected { 2.2 } else { 1.4 };
+                    let w = if Some(t.id) == self.selected { self.cfg.line + 0.8 } else { self.cfg.line };
                     for (m, c) in t.curves.iter().enumerate() {
                         if t.hidden.contains(&m) {
                             continue;
@@ -2789,7 +3085,7 @@ impl App {
                 }
             }
             for t in &self.strips[s].traces {
-                let w = if Some(t.id) == self.selected { 2.6 } else if t.style == Style::Eye { 1.0 } else { 1.4 };
+                let w = if Some(t.id) == self.selected { self.cfg.line + 1.2 } else if t.style == Style::Eye { (self.cfg.line * 0.7).max(0.5) } else { self.cfg.line };
                 for (m, c) in t.curves.iter().enumerate() {
                     if !t.hidden.contains(&m) {
                         plot::draw_curve(&clip, c, &xvs[s], &yvs[s], *r, w);
@@ -2889,13 +3185,22 @@ impl App {
                 (Tool::V, icon::LINE_VERTICAL, "Vertical marker here"),
                 (Tool::H, icon::LINE_SEGMENT, "Horizontal marker here"),
                 (Tool::P, icon::CROSSHAIR, "Point marker on nearest trace"),
-                (Tool::A, "A", "Set A here"),
-                (Tool::B, "B", "Set B here"),
             ] {
                 if ui.button(format!("{glyph}  {label}")).clicked() {
                     tool = Some(t);
                     ui.close();
                 }
+            }
+            if marker.is_some() && ui.button(format!("{}  Edit this marker…", icon::PENCIL_SIMPLE)).clicked() {
+                self.sel_marker = marker;
+                ui.close();
+            }
+            if let (Some(m), Some(r)) = (marker, self.sel_marker)
+                && m != r
+                && ui.button(format!("{}  Difference from the selected marker   ctrl-click", icon::ARROWS_LEFT_RIGHT)).clicked()
+            {
+                self.delta = Some((r, m));
+                ui.close();
             }
             if marker.is_some() && ui.button(format!("{}  Delete this marker", icon::TRASH)).clicked() {
                 act = 1;
@@ -3073,8 +3378,11 @@ impl App {
 
     fn draw_markers(&self, painter: &egui::Painter, rects: &[Rect], yvs: &[YView], xvs: &[XView], doms: &[String]) {
         let mk = self.th().marker;
-        let ab = if self.light { Color32::from_rgb(190, 120, 0) } else { Color32::from_rgb(255, 230, 90) };
+        let ab = if self.cfg.light { Color32::from_rgb(190, 120, 0) } else { Color32::from_rgb(255, 230, 90) };
         for m in &self.markers {
+            let own = m.color.map(|[r, g, b]| Color32::from_rgb(r, g, b));
+            let mk = own.unwrap_or(mk);
+            let sel = self.sel_marker == Some(m.id);
             match &m.kind {
                 MKind::V { x, dom } => {
                     let x = *x;
@@ -3097,7 +3405,11 @@ impl App {
                             }
                             continue;
                         }
-                        plot::dashed_v(painter, px, *r, mk);
+                        if sel {
+                            painter.vline(px, r.y_range(), Stroke::new(2.0, mk));
+                        } else {
+                            plot::dashed_v(painter, px, *r, mk);
+                        }
                         if first {
                             plot::text_bg(painter, pos2(px + 3.0, r.top() + 2.0), Align2::LEFT_TOP, &format!("{} {}", m.name, eng(x, x_unit(dom))), mk);
                             first = false;
@@ -3135,7 +3447,11 @@ impl App {
                         continue;
                     }
                     let unit = x_unit(&doms[strip]);
-                    plot::dashed_h(painter, py, *r, mk);
+                    if sel {
+                        painter.hline(r.x_range(), py, Stroke::new(2.0, mk));
+                    } else {
+                        plot::dashed_h(painter, py, *r, mk);
+                    }
                     plot::text_bg(painter, pos2(r.right() - 3.0, py - 3.0), Align2::RIGHT_BOTTOM, &format!("{} {}", m.name, eng(y, &self.strip_unit(strip))), mk);
                     for t in &self.strips[strip].traces {
                         for c in &t.curves {
@@ -3158,17 +3474,17 @@ impl App {
                     if !r.contains(p) {
                         continue;
                     }
-                    let is_ab = m.name == "A" || m.name == "B";
-                    let col = if is_ab { ab } else { mk };
+                    let col = mk;
                     painter.circle_filled(p, 4.0, c.color);
-                    painter.circle_stroke(p, 6.0, Stroke::new(1.5, col));
+                    painter.circle_stroke(p, if sel { 7.5 } else { 6.0 }, Stroke::new(if sel { 2.5 } else { 1.5 }, col));
                     let txt = format!("{} ({}, {})", m.name, eng(*x, x_unit(&t.xname)), eng(y, &t.unit));
                     plot::text_bg(painter, p + vec2(8.0, -8.0), Align2::LEFT_BOTTOM, &txt, col);
                 }
             }
         }
-        if let (Some((a, b)), Some(r0)) = (self.delta_text(), rects.first()) {
-            plot::text_bg(painter, pos2(r0.right() - 4.0, r0.bottom() - 4.0), Align2::RIGHT_BOTTOM, &format!("A→B  {a}\n       {b}"), ab);
+        if let (Some((name, dx, dy)), Some(r0)) = (self.delta_text(), rects.first()) {
+            let txt = [dx, dy].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n");
+            plot::text_bg(painter, pos2(r0.right() - 4.0, r0.bottom() - 4.0), Align2::RIGHT_BOTTOM, &format!("{name}\n{txt}"), ab);
         }
     }
 }
@@ -3237,4 +3553,17 @@ mod tests {
         let back: Session = serde_json::from_str(&text).unwrap();
         assert_eq!((back.pages.len(), back.pages[0].strips[0].traces[0].file, back.pages[0].markers.len()), (1, 0, 1));
     }
+}
+
+/// Toolbar button size; the glyph is drawn at `TOOL_ICON` px.
+const TOOL: egui::Vec2 = egui::vec2(32.0, 28.0);
+const TOOL_ICON: f32 = 20.0;
+
+/// One toolbar icon: a fixed-size button, highlighted while `on`, greyed when not `enabled`.
+fn tool_btn(ui: &mut Ui, glyph: &str, tip: &str, on: bool, enabled: bool, color: Option<Color32>) -> egui::Response {
+    let mut text = RichText::new(glyph).size(TOOL_ICON);
+    if let Some(c) = color {
+        text = text.color(c);
+    }
+    ui.add_enabled(enabled, egui::Button::selectable(on, text).min_size(TOOL)).on_hover_text(tip)
 }
