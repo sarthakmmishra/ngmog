@@ -39,6 +39,18 @@ fn suffix(s: &str) -> Option<(f64, usize)> {
     None
 }
 
+impl std::fmt::Display for Tok {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Tok::Num(v) => write!(f, "number {v}"),
+            Tok::Str(s) => write!(f, "'{s}'"),
+            Tok::Name(n) => write!(f, "'{n}'"),
+            Tok::Func(n) => write!(f, "'{n}('"),
+            Tok::Op(c) => write!(f, "'{c}'"),
+        }
+    }
+}
+
 fn is_name_char(c: char) -> bool {
     c.is_alphanumeric() || "_.#<>[]$:@!".contains(c)
 }
@@ -75,8 +87,9 @@ fn lex(src: &str, is_func: &dyn Fn(&str) -> bool) -> Result<Vec<Tok>> {
                 v *= m;
                 i += n;
             }
-            // Trailing unit letters are ignored like SPICE does (`10pF`, `1kHz`).
-            while i < cs.len() && cs[i].is_alphabetic() {
+            // Trailing unit letters are ignored like SPICE does (`10pF`, `1kHz`),
+            // and so are the unit marks ngmog prints (`-3dB`, `62%`, `45°`, `2V·s`).
+            while i < cs.len() && (cs[i].is_alphabetic() || "°%·".contains(cs[i])) {
                 i += 1;
             }
             out.push(Tok::Num(v));
@@ -139,6 +152,10 @@ fn lex(src: &str, is_func: &dyn Fn(&str) -> bool) -> Result<Vec<Tok>> {
         } else if "+-*/^(),".contains(c) {
             out.push(Tok::Op(c));
             i += 1;
+        } else if c == '=' {
+            bail!(
+                "'=' is only for definitions at the start (name = expr); for .meas FIND/WHEN use value(w, x) or cross(w, level)"
+            );
         } else {
             bail!("unexpected character '{c}'");
         }
@@ -199,7 +216,10 @@ impl P {
                             break;
                         }
                         if !self.eat(',') {
-                            bail!("expected ',' or ')' in {f}(...)");
+                            match self.peek() {
+                                Some(t) => bail!("expected ',' or ')' in {f}(...), found {t}"),
+                                None => bail!("missing ')' to close {f}("),
+                            }
                         }
                     }
                 }
@@ -221,8 +241,8 @@ impl P {
                 self.i += 1;
                 self.expr(5)?
             }
-            Some(t) => bail!("unexpected {t:?}"),
-            None => bail!("unexpected end of expression"),
+            Some(t) => bail!("unexpected {t}"),
+            None => bail!("expression ends too early"),
         };
         loop {
             let op = match self.peek() {
@@ -254,8 +274,13 @@ pub fn parse(src: &str, is_func: &dyn Fn(&str) -> bool) -> Result<Expr> {
     }
     let mut p = P { t, i: 0, depth: 0 };
     let e = p.expr(0)?;
-    if p.i != p.t.len() {
-        bail!("unexpected {:?}", p.t[p.i]);
+    if let Some(t) = p.t.get(p.i) {
+        match t {
+            Tok::Op(')') => bail!("unmatched ')'"),
+            Tok::Op('(') => bail!("unexpected '(' after a value; to read a waveform at x use value(w, x)"),
+            Tok::Name(n) if n.eq_ignore_ascii_case("at") => bail!("unexpected 'at'; to read a waveform at x use value(w, x)"),
+            t => bail!("unexpected {t} after a complete expression (missing operator or comma?)"),
+        }
     }
     Ok(e)
 }

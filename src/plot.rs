@@ -221,7 +221,7 @@ pub fn text_bg(p: &egui::Painter, pos: Pos2, anchor: Align2, text: &str, color: 
 }
 
 /// Axis grid + labels for one strip. X labels only when `x_labels`.
-pub fn draw_axes(p: &egui::Painter, r: Rect, xv: &XView, yv: &YView, x_labels: bool, x_unit: &str, grid: Color32, text: Color32) {
+pub fn draw_axes(p: &egui::Painter, r: Rect, xv: &XView, yv: &YView, x_labels: bool, x_unit: &str, y_unit: &str, grid: Color32, text: Color32) {
     let font = FontId::monospace(10.5);
     let stroke = Stroke::new(1.0, grid);
     let faint = Stroke::new(1.0, grid.gamma_multiply(0.45));
@@ -242,10 +242,16 @@ pub fn draw_axes(p: &egui::Painter, r: Rect, xv: &XView, yv: &YView, x_labels: b
             }
         }
     }
+    // The unit is printed once, in the top-left corner of the gutter; tick labels are bare numbers.
+    let unit_rect = (!y_unit.is_empty()).then(|| {
+        p.text(pos2(r.left() - 4.0, r.top()), Align2::RIGHT_TOP, y_unit, FontId::proportional(11.5), text.gamma_multiply(1.4))
+    });
     for v in lin_ticks(yv.y0, yv.y1, (r.height() / 35.0).max(2.0) as usize) {
         let y = yv.to_px(v, r);
         p.line_segment([pos2(r.left(), y), pos2(r.right(), y)], stroke);
-        p.text(pos2(r.left() - 4.0, y), Align2::RIGHT_CENTER, eng(v, ""), font.clone(), text);
+        if unit_rect.is_none_or(|u| y > u.bottom() + 6.0) {
+            p.text(pos2(r.left() - 4.0, y), Align2::RIGHT_CENTER, crate::fmt::tick(v, y_unit), font.clone(), text);
+        }
     }
     p.rect_stroke(r, 0.0, Stroke::new(1.0, grid.gamma_multiply(1.6)), egui::StrokeKind::Inside);
 }
@@ -282,14 +288,17 @@ pub const PALETTE: [Color32; 10] = [
     Color32::from_rgb(0xd0, 0xa0, 0x70),
 ];
 
-/// Shade k of n family members: from the base colour toward white.
+/// Colour of family member k of n: distinct hues spread around the wheel from
+/// the trace's base colour, so neighbouring runs are easy to tell apart.
 pub fn shade(c: Color32, k: usize, n: usize) -> Color32 {
     if n <= 1 {
         return c;
     }
-    let t = 0.65 * k as f32 / (n - 1) as f32;
-    let mix = |a: u8| (a as f32 + (255.0 - a as f32) * t) as u8;
-    Color32::from_rgb(mix(c.r()), mix(c.g()), mix(c.b()))
+    let mut h = egui::ecolor::Hsva::from(c);
+    h.h = (h.h + 0.8 * k as f32 / n as f32).fract();
+    h.s = h.s.max(0.55);
+    h.v = h.v.max(0.85);
+    Color32::from(h)
 }
 
 #[cfg(test)]

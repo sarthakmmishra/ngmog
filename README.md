@@ -26,7 +26,7 @@ target/release/ngmog calc tran.raw -p tran1 --csv 'deriv(v(out))'
 Type or browse a netlist in the top bar and press **Run ngspice** (F5).
 A deck without a `.control` block is run as `ngspice -b -r <deck>.raw <deck>`;
 a deck with one is run as `ngspice -b <deck>` and every `.raw` it wrote is loaded.
-Output goes to the *ngspice log* tab. Note that ngspice skips `.meas` when `-r`
+Output goes to the *ngspice log* tab of the bottom drawer (ctrl-J). Note that ngspice skips `.meas` when `-r`
 is used — use the calculator instead, or write the raw from a `.control` block.
 
 Open raw files are watched: re-running a simulation anywhere reloads them, keeping
@@ -38,19 +38,32 @@ Click a signal to plot it in the current strip (AC signals as dB20), shift-click
 new strip, right-click for phase / magnitude / real / imag / Bode / derivative.
 Strips stack vertically; strips with the same sweep variable share an X axis, so a
 transient and an AC analysis can be on screen together. Log frequency axes come from
-the raw file.
+the raw file. A strip takes one unit: plotting a current into a strip of voltages
+starts a new strip. Raw and netlist files can be dropped on the window.
+
+The icon bar under the menus holds open/reload, the netlist and Run, the signals
+panel and drawer toggles, fit / zoom back / new strip / new tab, the marker tools,
+and CSV/PNG export.
+
+**Tabs.** ctrl-T (or the ⊞ icon) opens another viewer tab with its own strips,
+markers and zoom; tabs appear above the plot once there are two. Double-click a tab
+to rename it, right-click to duplicate or close, ctrl-PgUp/PgDn to switch.
 
 | | |
 |---|---|
 | wheel | zoom X about the pointer |
 | shift-wheel, or wheel over the Y labels | zoom Y of that strip |
 | left- or middle-drag | pan |
-| right-drag / right-click | box zoom / zoom out 2x |
-| F | fit all |
+| right-drag | box zoom |
+| right-click | menu: markers here, delete marker, remove trace, zoom out / back, fit, auto Y |
+| F / Backspace | fit all / zoom back |
 | click trace or legend, Del | select, remove |
 | N | new strip |
 
 ## Markers
+
+Press a key over the plot, or pick a marker tool in the icon bar and click
+(shift-click keeps the tool armed, Esc disarms it).
 
 | key | marker |
 |---|---|
@@ -61,12 +74,15 @@ the raw file.
 | drag | move a marker (point markers slide along their trace) |
 | D / shift-D | delete the marker under the pointer / all markers |
 
-The *Markers* tab lists every reading; **Copy table** puts it on the clipboard as TSV.
+The *Markers* tab of the drawer lists every reading; **Copy table** puts it on the clipboard as TSV.
 
 ## Calculator
 
-Type an expression in the *Calculator* tab. Enter plots a waveform (shift-Enter in a
-new strip) or prints a number; ctrl-Enter only prints. Up/Down recall history.
+Type an expression in the one-line calculator under the plot (E focuses it). The
+context box on its left picks the plot names refer to; clicking a strip sets it to
+that strip's plot. Enter plots a waveform (shift-Enter in a new strip) or prints a
+number with its unit beside the input; ctrl-Enter only prints. Up/Down recall
+history; the *Results* tab of the drawer keeps every result.
 `name = expr` defines a signal that can be used in other expressions and is listed
 under *Definitions*; `name =` deletes it.
 
@@ -126,7 +142,7 @@ ngmog calc tran.raw 'p = v(vdd) * -i(vdd)' 'avg(p)' 'ymax(p)'
 
 ## Sessions
 
-Traces, strips, markers, definitions and zoom are saved on exit to
+Tabs, traces, strips, markers, definitions and zoom are saved on exit to
 `<first file>.raw.ngmog.json` and restored when that file is opened again
 (*File ▸ Save session* saves now).
 

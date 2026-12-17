@@ -7,12 +7,22 @@ pub fn eng(v: f64, unit: &str) -> String {
     eng_digits(v, unit, 4)
 }
 
+/// Units read as plain numbers: "-3.01dB", "62.6%", "-162°", never "62.6m%".
+fn plain(unit: &str) -> bool {
+    matches!(unit, "dB" | "°" | "%")
+}
+
 pub fn eng_digits(v: f64, unit: &str, digits: usize) -> String {
     if v == 0.0 {
         return format!("0{unit}");
     }
     if !v.is_finite() {
         return format!("{v}{unit}");
+    }
+    if plain(unit) && v.abs() >= 1e-4 && v.abs() < 1e7 {
+        let int_digits = v.abs().log10().floor() as i32 + 1;
+        let dec = (digits as i32 - int_digits).max(0) as usize;
+        return format!("{}{unit}", trim(format!("{v:.dec$}")));
     }
     // No P/E: SPICE reads P as pico. Beyond tera, plain exponent notation.
     const P: [(&str, i32); 11] = [
@@ -26,11 +36,16 @@ pub fn eng_digits(v: f64, unit: &str, digits: usize) -> String {
     let m = v / 10f64.powi(e);
     let int_digits = (m.abs().log10().floor() as i32 + 1).max(1) as usize;
     let dec = digits.saturating_sub(int_digits);
-    let mut s = format!("{m:.dec$}");
-    if s.contains('.') {
-        s = s.trim_end_matches('0').trim_end_matches('.').to_string();
-    }
-    format!("{s}{p}{unit}")
+    format!("{}{p}{unit}", trim(format!("{m:.dec$}")))
+}
+
+fn trim(s: String) -> String {
+    if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s }
+}
+
+/// Axis tick label: the number only (the unit is printed once per axis).
+pub fn tick(v: f64, unit: &str) -> String {
+    if plain(unit) { eng_digits(v, "%", 4).trim_end_matches('%').to_string() } else { eng(v, "") }
 }
 
 #[cfg(test)]
@@ -44,6 +59,10 @@ mod tests {
         assert_eq!(eng(1.0, ""), "1");
         assert_eq!(eng(123456.0, ""), "123.5k");
         assert_eq!(eng(2.5e6, "Hz"), "2.5MegHz");
+        assert_eq!(eng(62.62, "%"), "62.62%");
+        assert_eq!(eng(0.0025, "%"), "0.0025%");
+        assert_eq!(eng(-3.0103, "dB"), "-3.01dB");
+        assert_eq!(tick(0.5, "dB"), "0.5");
     }
 
     #[test]

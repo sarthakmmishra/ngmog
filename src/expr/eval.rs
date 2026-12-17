@@ -57,27 +57,43 @@ impl Value {
     }
 }
 
-pub fn fmt_scalar(c: Complex64) -> String {
+pub fn fmt_scalar(c: Complex64, unit: &str) -> String {
     if c.im == 0.0 {
-        crate::fmt::eng_digits(c.re, "", 6)
+        crate::fmt::eng_digits(c.re, unit, 6)
     } else {
         format!(
-            "{} {} j{}  (mag {}, phase {}°)",
-            crate::fmt::eng_digits(c.re, "", 6),
+            "{} {} j{}  (mag {}, phase {})",
+            crate::fmt::eng_digits(c.re, unit, 6),
             if c.im < 0.0 { "-" } else { "+" },
-            crate::fmt::eng_digits(c.im.abs(), "", 6),
-            crate::fmt::eng_digits(c.norm(), "", 6),
-            crate::fmt::eng_digits(c.arg().to_degrees(), "", 5)
+            crate::fmt::eng_digits(c.im.abs(), unit, 6),
+            crate::fmt::eng_digits(c.norm(), unit, 6),
+            crate::fmt::eng_digits(c.arg().to_degrees(), "°", 5)
         )
     }
 }
 
+impl Value {
+    /// Display with numbers in `unit` (see `units::unit_of`).
+    pub fn show(&self, unit: &str) -> String {
+        Shown(self, unit).to_string()
+    }
+}
+
+struct Shown<'a>(&'a Value, &'a str);
+
 impl std::fmt::Display for Value {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        match self {
-            Value::S(c) => write!(f, "{}", fmt_scalar(*c)),
+        write!(f, "{}", Shown(self, ""))
+    }
+}
+
+impl std::fmt::Display for Shown<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let unit = self.1;
+        match self.0 {
+            Value::S(c) => write!(f, "{}", fmt_scalar(*c, unit)),
             Value::Str(s) => write!(f, "'{s}'"),
-            Value::W(w) if w.len() == 1 => write!(f, "{}", fmt_scalar(w.y.get(0))),
+            Value::W(w) if w.len() == 1 => write!(f, "{}", fmt_scalar(w.y.get(0), unit)),
             Value::W(w) => {
                 let n = w.len();
                 write!(
@@ -94,7 +110,7 @@ impl std::fmt::Display for Value {
                     if i > 0 {
                         writeln!(f)?;
                     }
-                    write!(f, "{l}: {x}")?;
+                    write!(f, "{l}: {}", Shown(x, unit))?;
                 }
                 Ok(())
             }
@@ -210,7 +226,7 @@ impl Ctx<'_> {
                 _ => {}
             }
         }
-        bail!("unknown name '{name}' in {}", p.id)
+        bail!("{}", unknown_name(name, p))
     }
 
     fn find_file(&self, name: &str) -> Result<usize> {
@@ -219,6 +235,71 @@ impl Ctx<'_> {
             .position(|d| d.file_name().eq_ignore_ascii_case(name) || d.path.to_string_lossy() == name)
             .ok_or_else(|| anyhow!("no open file named '{name}'"))
     }
+}
+
+/// Error text for a name that is neither a vector, a definition nor a constant,
+/// with the most likely fix.
+fn unknown_name(name: &str, p: &crate::data::PlotData) -> String {
+    let l = name.to_ascii_lowercase();
+    if ["rise", "fall", "either", "hann", "rect", "low", "high", "band"].contains(&l.as_str()) {
+        return format!("unknown name '{name}': text arguments take single quotes, e.g. '{l}'");
+    }
+    if let Some((head, _)) = l.split_once('(')
+        && !matches!(head, "v" | "i")
+    {
+        let near = closest(head, super::funcs::FUNCS.iter().map(|f| f.1.split('(').next().unwrap_or(f.0)));
+        return match near {
+            Some(f) => format!("unknown function '{head}': did you mean {f}?"),
+            None => format!("unknown function '{head}' (see Help > Calculator functions)"),
+        };
+    }
+    if l.starts_with("i(") && !["i(v", "i(e", "i(h", "i(l", "i(b"].iter().any(|p| l.starts_with(p)) {
+        return format!(
+            "'{name}' is not in {}: ngspice saves currents of voltage sources only (add a 0 V source, or .save @r1[i])",
+            p.id
+        );
+    }
+    let leaf = l.trim_start_matches("v(").trim_end_matches(')');
+    let mut near: Vec<&str> = p
+        .vars
+        .iter()
+        .map(|v| v.name.as_str())
+        .filter(|v| {
+            let vl = v.to_ascii_lowercase();
+            let vleaf = vl.trim_start_matches("v(").trim_end_matches(')');
+            levenshtein(leaf, vleaf) <= 2 || (leaf.len() >= 3 && vleaf.contains(leaf))
+        })
+        .take(6)
+        .collect();
+    if near.is_empty() {
+        near = p.vars.iter().skip(1).take(8).map(|v| v.name.as_str()).collect();
+        let more = if p.vars.len() > 9 { ", ..." } else { "" };
+        return format!("unknown name '{name}' in {}; it has {}{more}", p.id, near.join(", "));
+    }
+    format!("unknown name '{name}' in {}; did you mean {}?", p.id, near.join(" or "))
+}
+
+fn closest<'a>(word: &str, options: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    options
+        .map(|o| (levenshtein(word, &o.to_ascii_lowercase()), o))
+        .filter(|(d, _)| *d <= 2)
+        .min_by_key(|(d, _)| *d)
+        .map(|(_, o)| o)
+}
+
+fn levenshtein(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut prev = row[0];
+        row[0] = i + 1;
+        for j in 0..b.len() {
+            let cur = row[j + 1];
+            row[j + 1] = (prev + (ca != b[j]) as usize).min(row[j] + 1).min(cur + 1);
+            prev = cur;
+        }
+    }
+    row[b.len()]
 }
 
 /// Apply `f` to each member of a family, pairing families member by member.

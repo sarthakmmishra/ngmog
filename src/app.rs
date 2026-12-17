@@ -14,9 +14,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::data::Dataset;
 use crate::expr::parse::{Expr, parse, split_def};
-use crate::expr::{Ctx, Value, funcs};
+use crate::expr::{Ctx, Value, funcs, units};
 use crate::fmt::eng;
 use crate::plot::{self, Curve, PALETTE, XView, YView};
+use egui_phosphor::regular as icon;
 use crate::run::{self, RunMsg};
 
 const BG: Color32 = Color32::from_rgb(16, 18, 22);
@@ -29,7 +30,8 @@ const SEL_STRIP: Color32 = Color32::from_rgb(70, 110, 170);
 pub struct Trace {
     pub id: u64,
     pub expr: String,
-    #[serde(skip)]
+    /// Index into the open files (the session's `files` list when saved).
+    #[serde(default)]
     pub file: usize,
     pub plot: String,
     pub color: usize,
@@ -39,6 +41,9 @@ pub struct Trace {
     pub error: Option<String>,
     #[serde(skip)]
     pub xname: String,
+    /// Unit of the values (V, A, dB, ° ...), "" when unknown.
+    #[serde(skip)]
+    pub unit: String,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -69,25 +74,67 @@ pub struct Marker {
     pub kind: MKind,
 }
 
-#[derive(Serialize, Deserialize, Default)]
-struct Session {
-    files: Vec<PathBuf>,
-    /// file index for each strip's traces, parallel to `strips`.
-    trace_files: Vec<Vec<usize>>,
+/// One viewer tab: its own strips, markers and zoom.
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Page {
+    name: String,
     strips: Vec<Strip>,
-    defs: Vec<(String, String)>,
+    #[serde(default)]
+    cur_strip: usize,
     markers: Vec<Marker>,
     #[serde(default)]
     xv: HashMap<String, XView>,
-    netlist: String,
-    next_id: u64,
 }
 
+#[derive(Serialize, Deserialize, Default)]
+struct Session {
+    files: Vec<PathBuf>,
+    #[serde(default)]
+    pages: Vec<Page>,
+    #[serde(default)]
+    page: usize,
+    defs: Vec<(String, String)>,
+    netlist: String,
+    next_id: u64,
+    // Sessions written before tabs existed: one page, trace files kept apart.
+    #[serde(default, skip_serializing)]
+    trace_files: Vec<Vec<usize>>,
+    #[serde(default, skip_serializing)]
+    strips: Vec<Strip>,
+    #[serde(default, skip_serializing)]
+    markers: Vec<Marker>,
+    #[serde(default, skip_serializing)]
+    xv: HashMap<String, XView>,
+}
+
+/// Tabs of the bottom drawer.
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
     Calc,
     Markers,
     Log,
+}
+
+/// Marker kinds that can be placed from the toolbar, keys or context menu.
+#[derive(Clone, Copy, PartialEq)]
+enum Tool {
+    V,
+    H,
+    P,
+    A,
+    B,
+}
+
+impl Tool {
+    fn what(self) -> &'static str {
+        match self {
+            Tool::V => "a vertical marker",
+            Tool::H => "a horizontal marker",
+            Tool::P => "a point marker",
+            Tool::A => "point marker A",
+            Tool::B => "point marker B",
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -154,6 +201,24 @@ pub struct App {
     show_help: bool,
     show_funcs: bool,
     focus_calc: bool,
+
+    /// Viewer tabs. The active one's content lives in `strips`/`markers`/`xv`/
+    /// `cur_strip`; its slot here is empty until it is switched away from.
+    pages: Vec<Page>,
+    page: usize,
+    renaming: Option<usize>,
+    show_signals: bool,
+    /// Bottom drawer (results, marker table, ngspice log).
+    drawer: bool,
+    /// Marker waiting for a click in the plot.
+    place: Option<Tool>,
+    /// Pointer position where the plot context menu was opened.
+    menu_at: Option<Hover>,
+    /// Zoom history for "back": X views and each strip's manual Y range.
+    zoom_hist: Vec<(HashMap<String, XView>, Vec<Option<(f64, f64)>>)>,
+    zoom_pushed: Instant,
+    /// The drawer was opened by a run (to show the log) and closes again if it succeeds.
+    run_opened_drawer: bool,
 }
 
 fn needs_quotes(name: &str) -> bool {
@@ -184,6 +249,9 @@ fn is_netlist(p: &Path) -> bool {
 impl App {
     pub fn new(cc: &eframe::CreationContext, args: Vec<String>) -> App {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        let mut fonts = egui::FontDefinitions::default();
+        egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+        cc.egui_ctx.set_fonts(fonts);
         let (watch_tx, watch_rx) = channel();
         let (shot_tx, shot_rx) = channel();
         let mut app = App {
@@ -224,6 +292,16 @@ impl App {
             show_help: false,
             show_funcs: false,
             focus_calc: false,
+            pages: vec![Page { name: "Page 1".into(), ..Default::default() }],
+            page: 0,
+            renaming: None,
+            show_signals: true,
+            drawer: false,
+            place: None,
+            menu_at: None,
+            zoom_hist: vec![],
+            zoom_pushed: Instant::now(),
+            run_opened_drawer: false,
         };
         let ctx = cc.egui_ctx.clone();
         let mut run_now = None;
@@ -238,6 +316,7 @@ impl App {
         }
         if let Some(first) = app.data.first().map(|d| d.path.clone()) {
             app.load_session(&first);
+            app.auto_plot();
         }
         if let Some(p) = run_now {
             app.start_run(p, &ctx);
@@ -317,9 +396,22 @@ impl App {
         Ctx { data: &self.data, file, plot: p, defs: &self.defs }.eval_str(src)
     }
 
+    fn unit_in(&self, file: usize, plot: &str, src: &str) -> String {
+        let p = self.data.get(file).and_then(|d| d.plot(plot).map(|i| &d.plots[i]));
+        p.map(|p| units::unit_of(src, p, &self.defs)).unwrap_or_default()
+    }
+
+    /// Unit shared by every trace of a strip, "" when mixed or unknown.
+    fn strip_unit(&self, s: usize) -> String {
+        let mut us = self.strips.get(s).into_iter().flat_map(|s| &s.traces).filter(|t| t.error.is_none()).map(|t| t.unit.as_str());
+        let first = us.next().unwrap_or("");
+        if us.all(|u| u == first) { first.to_string() } else { String::new() }
+    }
+
     fn eval_trace(&self, t: &mut Trace) {
         t.curves.clear();
         t.error = None;
+        t.unit = self.unit_in(t.file, &t.plot, &t.expr);
         match self.eval_in(t.file, &t.plot, &t.expr) {
             Ok(v) if v.is_wave() => {
                 let cs = v.curves();
@@ -343,12 +435,94 @@ impl App {
         }
     }
 
+    /// Re-evaluate every trace on every page (after a reload or a changed definition).
     fn refresh(&mut self) {
         let mut strips = std::mem::take(&mut self.strips);
-        for t in strips.iter_mut().flat_map(|s| &mut s.traces) {
+        let mut pages = std::mem::take(&mut self.pages);
+        for t in strips.iter_mut().chain(pages.iter_mut().flat_map(|p| &mut p.strips)).flat_map(|s| &mut s.traces) {
             self.eval_trace(t);
         }
         self.strips = strips;
+        self.pages = pages;
+    }
+
+    /// A first look at a small result with no saved session: plot its few signals.
+    fn auto_plot(&mut self) {
+        if self.strips.iter().any(|s| !s.traces.is_empty()) || self.pages.len() > 1 {
+            return;
+        }
+        let Some(d) = self.data.first() else { return };
+        let Some(pi) = d.plots.iter().rposition(|p| p.members.iter().all(|m| m.x.len() > 1)) else { return };
+        let p = &d.plots[pi];
+        if p.vars.len() > 5 {
+            return;
+        }
+        let id = p.id.clone();
+        let exprs: Vec<String> = p.vars[1..].iter().map(|v| if p.complex { format!("db20({})", quote(&v.name)) } else { quote(&v.name) }).collect();
+        self.sel = (0, pi);
+        for e in exprs {
+            self.add_trace(&e, 0, &id, PlotMode::Here);
+        }
+    }
+
+    // ---- pages (viewer tabs) -------------------------------------------
+
+    fn stash_page(&mut self) {
+        let p = &mut self.pages[self.page];
+        p.strips = std::mem::take(&mut self.strips);
+        p.markers = std::mem::take(&mut self.markers);
+        p.xv = std::mem::take(&mut self.xv);
+        p.cur_strip = self.cur_strip;
+    }
+
+    /// Make page i active. Its slot must hold its content (stashed or loaded).
+    fn show_page(&mut self, i: usize) {
+        let p = &mut self.pages[i];
+        self.page = i;
+        self.strips = std::mem::take(&mut p.strips);
+        self.markers = std::mem::take(&mut p.markers);
+        self.xv = std::mem::take(&mut p.xv);
+        if self.strips.is_empty() {
+            self.strips.push(Strip::default());
+        }
+        self.cur_strip = p.cur_strip.min(self.strips.len() - 1);
+        self.selected = None;
+        self.hover = None;
+        self.zoom_hist.clear();
+    }
+
+    fn switch_page(&mut self, i: usize) {
+        if i != self.page && i < self.pages.len() {
+            self.stash_page();
+            self.show_page(i);
+        }
+    }
+
+    fn new_page(&mut self, copy_of: Option<usize>) {
+        self.stash_page();
+        let page = match copy_of {
+            Some(i) => Page { name: format!("{} copy", self.pages[i].name), ..self.pages[i].clone() },
+            None => {
+                let n = (1..).find(|k| !self.pages.iter().any(|p| p.name == format!("Page {k}"))).unwrap();
+                Page { name: format!("Page {n}"), ..Default::default() }
+            }
+        };
+        let at = copy_of.map_or(self.pages.len(), |i| i + 1);
+        self.pages.insert(at, page);
+        self.show_page(at);
+    }
+
+    fn close_page(&mut self, i: usize) {
+        if self.pages.len() == 1 {
+            self.strips = vec![Strip::default()];
+            self.markers.clear();
+            self.cur_strip = 0;
+            return;
+        }
+        self.stash_page();
+        self.pages.remove(i);
+        let next = if self.page > i { self.page - 1 } else { self.page.min(self.pages.len() - 1) };
+        self.show_page(next);
     }
 
     fn add_trace(&mut self, expr: &str, file: usize, plot: &str, mode: PlotMode) -> bool {
@@ -361,6 +535,7 @@ impl App {
             curves: vec![],
             error: None,
             xname: String::new(),
+            unit: String::new(),
         };
         self.eval_trace(&mut t);
         if let Some(e) = &t.error {
@@ -371,7 +546,10 @@ impl App {
         self.next_color += 1;
         let dom = t.xname.to_ascii_lowercase();
         let other_dom = !self.dom(self.cur_strip).is_empty() && self.dom(self.cur_strip) != dom;
-        if (mode == PlotMode::NewStrip || other_dom) && !self.strips[self.cur_strip].traces.is_empty() {
+        // V and A (or dB and °) on one Y axis make neither readable: give the new unit its own strip.
+        let su = self.strip_unit(self.cur_strip);
+        let other_unit = !su.is_empty() && !t.unit.is_empty() && su != t.unit;
+        if (mode == PlotMode::NewStrip || other_dom || other_unit) && !self.strips[self.cur_strip].traces.is_empty() {
             self.strips.push(Strip::default());
             self.cur_strip = self.strips.len() - 1;
         }
@@ -395,6 +573,7 @@ impl App {
     }
 
     fn fit(&mut self) {
+        self.push_zoom(false);
         let doms: Vec<String> = (0..self.strips.len()).map(|s| self.dom(s)).collect();
         for d in doms {
             self.fit_dom(&d);
@@ -487,7 +666,8 @@ impl App {
                     if !self.def_order.iter().any(|n| n.to_ascii_lowercase() == key) {
                         self.def_order.push(name.to_string());
                     }
-                    self.results.push((src.clone(), format!("{name} := {v}"), false));
+                    let u = self.unit_in(file, &plot_id, name);
+                    self.results.push((src.clone(), format!("{name} := {}", v.show(&u)), false));
                     self.refresh();
                     if v.is_wave() && mode != PlotMode::EvalOnly {
                         let already = self.strips.iter().flat_map(|s| &s.traces).any(|t| t.expr.eq_ignore_ascii_case(name));
@@ -506,12 +686,13 @@ impl App {
             }
             return;
         }
+        let u = self.unit_in(file, &plot_id, &src);
         match self.eval_in(file, &plot_id, &src) {
             Ok(v) if v.is_wave() && mode != PlotMode::EvalOnly => {
                 self.add_trace(&src, file, &plot_id, mode);
-                self.results.push((src, format!("{v}"), false));
+                self.results.push((src, v.show(&u), false));
             }
-            Ok(v) => self.results.push((src, format!("{v}"), false)),
+            Ok(v) => self.results.push((src, v.show(&u), false)),
             Err(e) => self.results.push((src, format!("{e:#}"), true)),
         }
     }
@@ -530,6 +711,8 @@ impl App {
         }
         self.run_log.clear();
         self.tab = Tab::Log;
+        self.run_opened_drawer = !self.drawer;
+        self.drawer = true;
         self.status = format!("Running ngspice on {} ...", netlist.display());
         let ctx = ctx.clone();
         self.run_rx = Some(run::start(netlist, move || ctx.request_repaint()));
@@ -567,14 +750,21 @@ impl App {
             }
             if was_empty && let Some(first) = self.data.first().map(|d| d.path.clone()) {
                 self.load_session(&first);
+                self.auto_plot();
             }
-            self.status = format!(
-                "ngspice {} — {}",
-                if ok { "finished" } else { "FAILED (see log)" },
-                if raws.is_empty() { "no raw file written".to_string() } else { format!("loaded {} raw file(s)", raws.len()) }
-            );
-            if ok {
+            self.status = if !ok {
+                "ngspice FAILED (see the log)".to_string()
+            } else if raws.is_empty() {
+                let stem = Path::new(self.netlist.trim()).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or("deck".into());
+                format!("ngspice finished but wrote no raw file: add  write {stem}.raw  after the analyses in the .control block")
+            } else {
+                format!("ngspice finished — loaded {} raw file(s)", raws.len())
+            };
+            if ok && !raws.is_empty() {
                 self.tab = Tab::Calc;
+                if self.run_opened_drawer {
+                    self.drawer = false;
+                }
             }
         }
         // Debounce: reload once a file has been quiet for 400 ms, never mid-run.
@@ -605,15 +795,22 @@ impl App {
 
     fn save_session(&self) -> anyhow::Result<PathBuf> {
         let path = self.session_path().ok_or_else(|| anyhow::anyhow!("nothing open"))?;
-        let s = Session {
-            files: self.data.iter().map(|d| d.path.clone()).collect(),
-            trace_files: self.strips.iter().map(|s| s.traces.iter().map(|t| t.file).collect()).collect(),
+        let mut pages = self.pages.clone();
+        pages[self.page] = Page {
+            name: self.pages[self.page].name.clone(),
             strips: self.strips.clone(),
-            defs: self.def_order.iter().filter_map(|n| self.defs.get(&n.to_ascii_lowercase()).map(|v| (n.clone(), v.clone()))).collect(),
+            cur_strip: self.cur_strip,
             markers: self.markers.clone(),
             xv: self.xv.clone(),
+        };
+        let s = Session {
+            files: self.data.iter().map(|d| d.path.clone()).collect(),
+            pages,
+            page: self.page,
+            defs: self.def_order.iter().filter_map(|n| self.defs.get(&n.to_ascii_lowercase()).map(|v| (n.clone(), v.clone()))).collect(),
             netlist: self.netlist.clone(),
             next_id: self.next_id,
+            ..Default::default()
         };
         std::fs::write(&path, serde_json::to_string_pretty(&s)?)?;
         Ok(path)
@@ -638,30 +835,35 @@ impl App {
             file_map.push(self.data.iter().position(|d| same_file(&d.path, f)));
         }
         for (n, v) in s.defs {
-            self.defs.insert(n.to_ascii_lowercase(), v);
-            self.def_order.push(n);
-        }
-        self.strips = s.strips;
-        // Re-bind trace files by position in the saved list.
-        for (si, strip) in self.strips.iter_mut().enumerate() {
-            for (ti, t) in strip.traces.iter_mut().enumerate() {
-                let saved = s.trace_files.get(si).and_then(|v| v.get(ti)).copied().unwrap_or(0);
-                // A file that is gone leaves the trace unbound ("file not open"),
-                // never silently bound to another file's vector of the same name.
-                t.file = file_map.get(saved).copied().flatten().unwrap_or(usize::MAX);
+            if self.defs.insert(n.to_ascii_lowercase(), v).is_none() {
+                self.def_order.push(n);
             }
         }
-        if self.strips.is_empty() {
-            self.strips.push(Strip::default());
+        let mut pages = s.pages;
+        if pages.is_empty() {
+            // Pre-tabs session: one page; trace files were stored beside the strips.
+            let mut strips = s.strips;
+            for (si, strip) in strips.iter_mut().enumerate() {
+                for (ti, t) in strip.traces.iter_mut().enumerate() {
+                    t.file = s.trace_files.get(si).and_then(|v| v.get(ti)).copied().unwrap_or(0);
+                }
+            }
+            pages.push(Page { name: "Page 1".into(), strips, cur_strip: 0, markers: s.markers, xv: s.xv });
         }
-        self.next_color = self.strips.iter().flat_map(|s| &s.traces).map(|t| t.color + 1).max().unwrap_or(0);
-        self.markers = s.markers;
+        // Re-bind trace files by position in the saved list. A file that is gone
+        // leaves the trace unbound ("file not open"), never silently bound to
+        // another file's vector of the same name.
+        for t in pages.iter_mut().flat_map(|p| &mut p.strips).flat_map(|s| &mut s.traces) {
+            t.file = file_map.get(t.file).copied().flatten().unwrap_or(usize::MAX);
+        }
+        self.next_color = pages.iter().flat_map(|p| &p.strips).flat_map(|s| &s.traces).map(|t| t.color + 1).max().unwrap_or(0);
         self.next_id = s.next_id.max(self.next_id);
         if self.netlist.is_empty() {
             self.netlist = s.netlist;
         }
+        self.pages = pages;
+        self.show_page(s.page.min(self.pages.len() - 1));
         self.refresh();
-        self.xv = s.xv;
         for d in (0..self.strips.len()).map(|i| self.dom(i)).collect::<Vec<_>>() {
             if !self.xv.contains_key(&d) {
                 self.fit_dom(&d);
@@ -818,7 +1020,7 @@ impl App {
                     let ts = (0..self.strips.len()).filter(|&s| self.dom(s) == *dom).flat_map(|s| &self.strips[s].traces);
                     for t in ts {
                         for c in &t.curves {
-                            rows.push([m.name.clone(), trace_label(t, c), eng(x, unit), eng(c.y_at(x), "")]);
+                            rows.push([m.name.clone(), trace_label(t, c), eng(x, unit), eng(c.y_at(x), &t.unit)]);
                         }
                     }
                 }
@@ -827,14 +1029,14 @@ impl App {
                     for t in self.strips.get(strip).map_or(&[][..], |s| &s.traces[..]) {
                         for c in &t.curves {
                             for xc in crate::meas::crossings(&c.x, &c.y, y, crate::meas::Edge::Either) {
-                                rows.push([m.name.clone(), trace_label(t, c), eng(xc, unit), eng(y, "")]);
+                                rows.push([m.name.clone(), trace_label(t, c), eng(xc, unit), eng(y, &t.unit)]);
                             }
                         }
                     }
                 }
                 MKind::P { trace, member, x } => {
                     if let Some((_, t, c)) = self.curve_of(trace, member) {
-                        rows.push([m.name.clone(), trace_label(t, c), eng(x, x_unit(&t.xname)), eng(c.y_at(x), "")]);
+                        rows.push([m.name.clone(), trace_label(t, c), eng(x, x_unit(&t.xname)), eng(c.y_at(x), &t.unit)]);
                     }
                 }
             }
@@ -849,22 +1051,23 @@ impl App {
     fn delta_text(&self) -> Option<(String, String)> {
         let get = |n: &str| {
             self.markers.iter().find(|m| m.name == n).and_then(|m| match m.kind {
-                MKind::P { trace, member, x } => self.curve_of(trace, member).map(|(s, t, c)| (x, c.y_at(x), t.xname.clone(), s)),
+                MKind::P { trace, member, x } => self.curve_of(trace, member).map(|(s, t, c)| (x, c.y_at(x), t.xname.clone(), s, t.unit.clone())),
                 _ => None,
             })
         };
         let (a, b) = (get("A")?, get("B")?);
         let unit = x_unit(&a.2);
         let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let yu = if a.4 == b.4 { a.4.as_str() } else { "" };
         let log = self.xview(a.3).is_some_and(|v| v.log);
         let slope = if log && a.0 > 0.0 && b.0 > 0.0 {
-            format!("{}/dec", eng(dy / (b.0 / a.0).log10(), ""))
+            format!("{}/dec", eng(dy / (b.0 / a.0).log10(), yu))
         } else {
-            format!("{}/{}", eng(dy / dx, ""), if unit.is_empty() { "x" } else { unit })
+            format!("{}/{}", eng(dy / dx, yu), if unit.is_empty() { "x" } else { unit })
         };
         Some((
             if unit == "s" { format!("Δx={}  1/Δx={}", eng(dx, unit), eng(1.0 / dx, "Hz")) } else { format!("Δx={}", eng(dx, unit)) },
-            format!("Δy={}  slope={slope}", eng(dy, "")),
+            format!("Δy={}  slope={slope}", eng(dy, yu)),
         ))
     }
 }
@@ -877,7 +1080,7 @@ fn trace_label(t: &Trace, c: &Curve) -> String {
     if c.label.is_empty() { t.expr.clone() } else { format!("{} [{}]", t.expr, c.label) }
 }
 
-fn write_png(path: &Path, img: &egui::ColorImage) -> anyhow::Result<()> {
+pub fn write_png(path: &Path, img: &egui::ColorImage) -> anyhow::Result<()> {
     let f = std::io::BufWriter::new(std::fs::File::create(path)?);
     let mut enc = png::Encoder::new(f, img.resolution()[0] as u32, img.resolution()[1] as u32);
     enc.set_color(png::ColorType::Rgba);
@@ -897,7 +1100,9 @@ const KEYS: &[(&str, &str)] = &[
     ("wheel", "zoom X about the pointer"),
     ("shift-wheel / wheel on Y labels", "zoom Y of that strip"),
     ("left- or middle-drag", "pan (Y too once the strip's Y is zoomed)"),
-    ("right-drag", "box zoom;  right-click: zoom out 2x"),
+    ("right-drag", "box zoom"),
+    ("right-click in plot", "markers here, delete marker, remove trace, zoom out / back, fit"),
+    ("Backspace", "zoom back"),
     ("F", "fit all"),
     ("V", "vertical marker at pointer (reads every trace)"),
     ("H", "horizontal marker at pointer (reads every crossing)"),
@@ -906,8 +1111,12 @@ const KEYS: &[(&str, &str)] = &[
     ("drag a marker", "move it"),
     ("D  /  shift-D", "delete marker under pointer  /  all markers"),
     ("Del", "remove selected trace"),
+    ("toolbar marker buttons", "arm a marker; click in the plot to place it (shift-click: keep placing)"),
     ("N", "new empty strip"),
-    ("E", "focus calculator"),
+    ("ctrl-T / ctrl-W", "new / close viewer tab;  ctrl-PgUp/PgDn: switch"),
+    ("ctrl-B / ctrl-J", "show/hide signals panel / bottom drawer (results, marker table, log)"),
+    ("ctrl-O", "open raw file (or drop files on the window)"),
+    ("E", "focus calculator (Enter plot, shift-Enter new strip, ctrl-Enter value only, ↑↓ history)"),
     ("ctrl-R", "reload all files"),
     ("F5", "run the netlist"),
     ("F1", "this help"),
@@ -920,24 +1129,39 @@ impl eframe::App for App {
         if self.run_rx.is_some() || !self.pending_reload.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(200));
         }
+        self.dropped_files(&ctx);
         self.top_bar(ui, &ctx);
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.horizontal(|ui| {
                 if self.run_rx.is_some() {
                     ui.spinner();
                 }
-                ui.label(RichText::new(&self.status).small());
+                let text = match self.place {
+                    Some(t) => format!("Click in the plot to place {} (Esc cancels)", t.what()),
+                    None => self.status.clone(),
+                };
+                ui.add(egui::Label::new(RichText::new(text).small()).truncate());
                 if let Some(h) = self.hover {
-                    let unit = x_unit(&self.dom(h.strip));
+                    let txt = format!("x={}  y={}", eng(h.x, x_unit(&self.dom(h.strip))), eng(h.y, &self.strip_unit(h.strip)));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(format!("x={}  y={}", eng(h.x, unit), eng(h.y, ""))).monospace().small());
+                        ui.label(RichText::new(txt).monospace().small());
                     });
                 }
             });
         });
-        egui::Panel::left("signals").resizable(true).default_size(270.0).show(ui, |ui| self.browser(ui));
-        egui::Panel::bottom("tools").resizable(true).default_size(210.0).show(ui, |ui| self.tools(ui));
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(BG)).show(ui, |ui| self.plot_ui(ui));
+        if self.show_signals {
+            egui::Panel::left("signals").resizable(true).default_size(210.0).min_size(140.0).show(ui, |ui| self.browser(ui));
+        }
+        egui::Panel::bottom("calc").show(ui, |ui| self.calc_bar(ui));
+        if self.drawer {
+            egui::Panel::bottom("drawer").resizable(true).default_size(170.0).min_size(60.0).show(ui, |ui| self.drawer_ui(ui));
+        }
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(BG)).show(ui, |ui| {
+            if self.pages.len() > 1 {
+                self.page_tabs(ui);
+            }
+            self.plot_ui(ui)
+        });
         self.windows(&ctx);
         self.hotkeys(&ctx);
     }
@@ -954,16 +1178,12 @@ impl App {
         egui::Panel::top("menu").show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("File", |ui| {
-                    if ui.button("Open raw file…").clicked() {
-                        for p in rfd::FileDialog::new().add_filter("ngspice raw", &["raw"]).add_filter("all", &["*"]).pick_files().unwrap_or_default() {
-                            self.open(&p);
-                        }
+                    if ui.button("Open raw file…   ctrl-O").clicked() {
+                        self.open_dialog();
                         ui.close();
                     }
                     if ui.button("Choose netlist…").clicked() {
-                        if let Some(p) = rfd::FileDialog::new().add_filter("netlist", &["cir", "sp", "spi", "net", "ckt", "spice"]).pick_file() {
-                            self.netlist = p.display().to_string();
-                        }
+                        self.pick_netlist();
                         ui.close();
                     }
                     if ui.button("Reload all   ctrl-R").clicked() {
@@ -992,13 +1212,20 @@ impl App {
                     }
                 });
                 ui.menu_button("View", |ui| {
+                    ui.checkbox(&mut self.show_signals, "Signals panel   ctrl-B");
+                    ui.checkbox(&mut self.drawer, "Results / markers / log drawer   ctrl-J");
+                    ui.separator();
                     if ui.button("Fit   F").clicked() {
                         self.fit();
                         ui.close();
                     }
+                    if ui.button("Zoom back   Backspace").clicked() {
+                        self.zoom_back();
+                        ui.close();
+                    }
+                    ui.separator();
                     if ui.button("New strip   N").clicked() {
-                        self.strips.push(Strip::default());
-                        self.cur_strip = self.strips.len() - 1;
+                        self.new_strip();
                         ui.close();
                     }
                     if ui.button("Remove empty strips").clicked() {
@@ -1015,6 +1242,19 @@ impl App {
                         self.markers.clear();
                         ui.close();
                     }
+                    ui.separator();
+                    if ui.button("New tab   ctrl-T").clicked() {
+                        self.new_page(None);
+                        ui.close();
+                    }
+                    if ui.button("Duplicate tab").clicked() {
+                        self.new_page(Some(self.page));
+                        ui.close();
+                    }
+                    if ui.add_enabled(self.pages.len() > 1, egui::Button::new("Close tab   ctrl-W")).clicked() {
+                        self.close_page(self.page);
+                        ui.close();
+                    }
                 });
                 ui.menu_button("Help", |ui| {
                     if ui.button("Keys and mouse   F1").clicked() {
@@ -1027,27 +1267,191 @@ impl App {
                     }
                 });
                 ui.separator();
-                ui.label("Netlist:");
-                ui.add(TextEdit::singleline(&mut self.netlist).desired_width(280.0).hint_text("path/to/deck.cir"));
-                if ui.small_button("…").on_hover_text("Browse").clicked()
-                    && let Some(p) = rfd::FileDialog::new().add_filter("netlist", &["cir", "sp", "spi", "net", "ckt", "spice"]).pick_file()
-                {
-                    self.netlist = p.display().to_string();
-                }
-                let running = self.run_rx.is_some();
-                if ui.add_enabled(!running && !self.netlist.trim().is_empty(), egui::Button::new("Run ngspice")).on_hover_text("F5").clicked() {
-                    self.start_run(PathBuf::from(self.netlist.trim()), ctx);
-                }
-                if running {
-                    ui.spinner();
-                }
+                self.toolbar(ui, ctx);
             });
         });
     }
 
+    /// The icon row: the things used every few seconds, so they are one click away.
+    fn toolbar(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        let ib = |ui: &mut Ui, glyph: &str, tip: &str, on: bool| {
+            ui.add(egui::Button::selectable(on, RichText::new(glyph).size(16.0))).on_hover_text(tip)
+        };
+        let gap = |ui: &mut Ui| ui.add_space(8.0);
+        if ib(ui, icon::FOLDER_OPEN, "Open raw file (ctrl-O)", false).clicked() {
+            self.open_dialog();
+        }
+        if ui.add_enabled(!self.data.is_empty(), egui::Button::new(RichText::new(icon::ARROW_CLOCKWISE).size(16.0)))
+            .on_hover_text("Reload all files (ctrl-R)")
+            .clicked()
+        {
+            (0..self.data.len()).for_each(|i| self.reload(i));
+        }
+        gap(ui);
+        ui.add(TextEdit::singleline(&mut self.netlist).desired_width(150.0).hint_text("netlist.cir"))
+            .on_hover_text(if self.netlist.is_empty() { "Netlist to run with ngspice" } else { &self.netlist });
+        if ib(ui, icon::DOTS_THREE, "Choose netlist…", false).clicked() {
+            self.pick_netlist();
+        }
+        let running = self.run_rx.is_some();
+        if ui.add_enabled(!running && !self.netlist.trim().is_empty(), egui::Button::new(RichText::new(icon::PLAY).size(16.0).color(Color32::from_rgb(120, 210, 120))))
+            .on_hover_text("Run ngspice (F5)")
+            .clicked()
+        {
+            self.start_run(PathBuf::from(self.netlist.trim()), ctx);
+        }
+        gap(ui);
+        if ib(ui, icon::SIDEBAR_SIMPLE, "Signals panel (ctrl-B)", self.show_signals).clicked() {
+            self.show_signals = !self.show_signals;
+        }
+        if ib(ui, icon::SQUARE_HALF_BOTTOM, "Results / markers / log drawer (ctrl-J)", self.drawer).clicked() {
+            self.drawer = !self.drawer;
+        }
+        gap(ui);
+        if ib(ui, icon::CORNERS_OUT, "Fit all (F)", false).clicked() {
+            self.fit();
+        }
+        if ui.add_enabled(!self.zoom_hist.is_empty(), egui::Button::new(RichText::new(icon::ARROW_U_UP_LEFT).size(16.0)))
+            .on_hover_text("Zoom back (Backspace)")
+            .clicked()
+        {
+            self.zoom_back();
+        }
+        if ib(ui, icon::ROWS_PLUS_BOTTOM, "New strip (N)", false).clicked() {
+            self.new_strip();
+        }
+        if ib(ui, icon::PLUS_SQUARE, "New tab (ctrl-T)", false).clicked() {
+            self.new_page(None);
+        }
+        gap(ui);
+        for (tool, glyph, tip) in [
+            (Tool::V, icon::LINE_VERTICAL, "Vertical marker (V): reads every trace at x"),
+            (Tool::H, icon::LINE_SEGMENT, "Horizontal marker (H): reads every crossing"),
+            (Tool::P, icon::CROSSHAIR, "Point marker on a trace (M)"),
+            (Tool::A, "A", "Reference marker A (A)"),
+            (Tool::B, "B", "Delta marker B (B): Δx, Δy, slope to A"),
+        ] {
+            if ib(ui, glyph, tip, self.place == Some(tool)).clicked() {
+                self.place = if self.place == Some(tool) { None } else { Some(tool) };
+            }
+        }
+        if ui.add_enabled(!self.markers.is_empty(), egui::Button::new(RichText::new(icon::BROOM).size(16.0)))
+            .on_hover_text("Clear markers (shift-D)")
+            .clicked()
+        {
+            self.markers.clear();
+        }
+        gap(ui);
+        if ib(ui, icon::FILE_CSV, "Export visible traces as CSV", false).clicked() {
+            self.export_csv();
+        }
+        if ib(ui, icon::IMAGE, "Save window as PNG", false).clicked() {
+            self.export_png(ctx);
+        }
+        gap(ui);
+        if ib(ui, icon::FUNCTION, "Calculator functions", self.show_funcs).clicked() {
+            self.show_funcs = !self.show_funcs;
+        }
+        if ib(ui, icon::QUESTION, "Keys and mouse (F1)", self.show_help).clicked() {
+            self.show_help = !self.show_help;
+        }
+    }
+
+    fn open_dialog(&mut self) {
+        for p in rfd::FileDialog::new().add_filter("ngspice raw", &["raw"]).add_filter("all", &["*"]).pick_files().unwrap_or_default() {
+            self.open(&p);
+        }
+    }
+
+    fn pick_netlist(&mut self) {
+        if let Some(p) = rfd::FileDialog::new().add_filter("netlist", &["cir", "sp", "spi", "net", "ckt", "spice"]).pick_file() {
+            self.netlist = p.display().to_string();
+        }
+    }
+
+    /// Raw files dropped on the window open; a dropped netlist is selected and run.
+    fn dropped_files(&mut self, ctx: &egui::Context) {
+        let paths: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
+        for p in paths {
+            if is_netlist(&p) {
+                self.netlist = p.display().to_string();
+                self.start_run(p, ctx);
+            } else {
+                self.open(&p);
+            }
+        }
+    }
+
+    fn new_strip(&mut self) {
+        self.strips.push(Strip::default());
+        self.cur_strip = self.strips.len() - 1;
+    }
+
+    fn page_tabs(&mut self, ui: &mut Ui) {
+        let mut action: Option<(usize, u8)> = None; // 0 switch, 1 close, 2 duplicate, 3 rename
+        ui.horizontal(|ui| {
+            ui.add_space(4.0);
+            ui.spacing_mut().item_spacing.x = 2.0;
+            for i in 0..self.pages.len() {
+                if self.renaming == Some(i) {
+                    let r = ui.add(TextEdit::singleline(&mut self.pages[i].name).desired_width(110.0));
+                    r.request_focus();
+                    if r.lost_focus() || ui.input(|i| i.key_pressed(Key::Enter)) {
+                        self.renaming = None;
+                        if self.pages[i].name.trim().is_empty() {
+                            self.pages[i].name = format!("Page {}", i + 1);
+                        }
+                    }
+                    continue;
+                }
+                let r = ui.add(egui::Button::selectable(i == self.page, &self.pages[i].name));
+                if r.clicked() {
+                    action = Some((i, 0));
+                }
+                if r.middle_clicked() {
+                    action = Some((i, 1));
+                }
+                if r.double_clicked() {
+                    action = Some((i, 3));
+                }
+                r.context_menu(|ui| {
+                    if ui.button("Rename").clicked() {
+                        action = Some((i, 3));
+                        ui.close();
+                    }
+                    if ui.button("Duplicate").clicked() {
+                        action = Some((i, 2));
+                        ui.close();
+                    }
+                    if ui.button("Close").clicked() {
+                        action = Some((i, 1));
+                        ui.close();
+                    }
+                });
+                if i == self.page && ui.small_button(icon::X).on_hover_text("Close tab (ctrl-W)").clicked() {
+                    action = Some((i, 1));
+                }
+            }
+            if ui.small_button(icon::PLUS).on_hover_text("New tab (ctrl-T)").clicked() {
+                action = Some((self.pages.len(), 4));
+            }
+        });
+        match action {
+            Some((i, 0)) => self.switch_page(i),
+            Some((i, 1)) => self.close_page(i),
+            Some((i, 2)) => self.new_page(Some(i)),
+            Some((i, 3)) => self.renaming = Some(i),
+            Some((_, 4)) => self.new_page(None),
+            _ => {}
+        }
+    }
+
     fn browser(&mut self, ui: &mut Ui) {
-        ui.add(TextEdit::singleline(&mut self.filter).hint_text("filter signals").desired_width(f32::INFINITY));
-        ui.separator();
+        ui.add_space(2.0);
+        ui.add(TextEdit::singleline(&mut self.filter).hint_text(format!("{}  filter signals", icon::MAGNIFYING_GLASS)).desired_width(f32::INFINITY));
+        ui.spacing_mut().item_spacing.y = 1.0;
+        ui.spacing_mut().indent = 12.0;
         let mut action: Option<(String, usize, String, PlotMode)> = None;
         let mut insert: Option<String> = None;
         let mut reload = None;
@@ -1059,7 +1463,7 @@ impl App {
                     let mut del = None;
                     for n in &self.def_order {
                         let body = self.defs.get(&n.to_ascii_lowercase()).cloned().unwrap_or_default();
-                        let r = ui.selectable_label(false, RichText::new(n).monospace()).on_hover_text(format!("{n} = {body}"));
+                        let r = ui.selectable_label(false, n.as_str()).on_hover_text(format!("{n} = {body}"));
                         let (f, p) = (self.sel.0, self.data[self.sel.0].plots[self.sel.1].id.clone());
                         if r.clicked() {
                             if ui.input(|i| i.modifiers.command) {
@@ -1118,7 +1522,16 @@ impl App {
                                         let name = &p.vars[vi].name;
                                         let q = quote(name);
                                         let leaf = leaf_name(name);
-                                        let r = ui.selectable_label(false, RichText::new(leaf).monospace()).on_hover_text(format!("{name} ({})", p.vars[vi].kind));
+                                        // An operating point has one value per signal: show it instead of a plot.
+                                        let text = if skip_x {
+                                            leaf
+                                        } else {
+                                            let c = p.members[0].cols[vi].get(0);
+                                            let u = units::kind_unit(&p.vars[vi].kind);
+                                            let v = if c.im == 0.0 { eng(c.re, u) } else { format!("{} @ {:.1}°", eng(c.norm(), u), c.arg().to_degrees()) };
+                                            format!("{leaf}   {v}")
+                                        };
+                                        let r = ui.selectable_label(false, text).on_hover_text(format!("{name} ({})", p.vars[vi].kind));
                                         let def = if p.complex { format!("db20({q})") } else { q.clone() };
                                         if r.clicked() {
                                             let m = ui.input(|i| i.modifiers);
@@ -1201,30 +1614,46 @@ impl App {
 
     fn close_file(&mut self, i: usize) {
         self.data.remove(i);
-        for s in &mut self.strips {
-            s.traces.retain(|t| t.file != i);
-            for t in &mut s.traces {
-                if t.file > i {
-                    t.file -= 1;
+        let fix = |strips: &mut Vec<Strip>, markers: &mut Vec<Marker>| {
+            for s in strips.iter_mut() {
+                s.traces.retain(|t| t.file != i);
+                for t in &mut s.traces {
+                    if t.file > i && t.file != usize::MAX {
+                        t.file -= 1;
+                    }
                 }
             }
+            let live: Vec<u64> = strips.iter().flat_map(|s| &s.traces).map(|t| t.id).collect();
+            markers.retain(|m| !matches!(m.kind, MKind::P { trace, .. } if !live.contains(&trace)));
+        };
+        fix(&mut self.strips, &mut self.markers);
+        for p in &mut self.pages {
+            fix(&mut p.strips, &mut p.markers);
         }
-        let live: Vec<u64> = self.strips.iter().flat_map(|s| &s.traces).map(|t| t.id).collect();
-        self.markers.retain(|m| !matches!(m.kind, MKind::P { trace, .. } if !live.contains(&trace)));
         self.pending_reload.clear();
         self.sel = if self.data.is_empty() { (0, 0) } else { (0, self.data[0].plots.len() - 1) };
         self.refresh();
     }
 
-    fn tools(&mut self, ui: &mut Ui) {
+    /// Bottom drawer: calculator history, marker table, ngspice log.
+    fn drawer_ui(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.tab, Tab::Calc, "Calculator");
-            ui.selectable_value(&mut self.tab, Tab::Markers, format!("Markers ({})", self.markers.len()));
-            ui.selectable_value(&mut self.tab, Tab::Log, if self.run_rx.is_some() { "ngspice log (running)" } else { "ngspice log" });
+            ui.selectable_value(&mut self.tab, Tab::Calc, format!("{} Results", icon::FUNCTION));
+            ui.selectable_value(&mut self.tab, Tab::Markers, format!("{} Markers ({})", icon::MAP_PIN, self.markers.len()));
+            ui.selectable_value(
+                &mut self.tab,
+                Tab::Log,
+                format!("{} ngspice log{}", icon::TERMINAL_WINDOW, if self.run_rx.is_some() { " (running)" } else { "" }),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button(icon::X).on_hover_text("Hide drawer (ctrl-J)").clicked() {
+                    self.drawer = false;
+                }
+            });
         });
         ui.separator();
         match self.tab {
-            Tab::Calc => self.calc_ui(ui),
+            Tab::Calc => self.results_ui(ui),
             Tab::Markers => self.markers_ui(ui),
             Tab::Log => {
                 egui::ScrollArea::both().stick_to_bottom(true).auto_shrink([false; 2]).show(ui, |ui| {
@@ -1236,70 +1665,88 @@ impl App {
         }
     }
 
-    fn calc_ui(&mut self, ui: &mut Ui) {
-        if self.data.is_empty() {
-            ui.label("Open a raw file to use the calculator.");
-            return;
-        }
+    /// One line under the plot: context, expression, last result.
+    fn calc_bar(&mut self, ui: &mut Ui) {
         let mut mode = None;
+        let mut input = None;
         ui.horizontal(|ui| {
-            ui.label("Context:");
+            ui.label(RichText::new(icon::CALCULATOR).size(16.0)).on_hover_text("Calculator (E)");
+            if self.data.is_empty() {
+                ui.add_enabled(false, TextEdit::singleline(&mut String::new()).hint_text("open a raw file to use the calculator").desired_width(f32::INFINITY));
+                return;
+            }
             let d = &self.data[self.sel.0];
-            let cur = format!("{} : {}", d.file_name(), d.plots[self.sel.1].id);
-            egui::ComboBox::from_id_salt("ctx").selected_text(cur).show_ui(ui, |ui| {
-                for (fi, d) in self.data.iter().enumerate() {
-                    for (pi, p) in d.plots.iter().enumerate() {
-                        ui.selectable_value(&mut self.sel, (fi, pi), format!("{} : {} · {}", d.file_name(), p.id, p.plotname));
+            let p = &d.plots[self.sel.1];
+            let many = self.data.len() > 1;
+            let cur = if many { format!("{}:{}", d.file_name(), p.id) } else { p.id.clone() };
+            egui::ComboBox::from_id_salt("ctx")
+                .selected_text(RichText::new(cur).small())
+                .width(70.0)
+                .show_ui(ui, |ui| {
+                    for (fi, d) in self.data.iter().enumerate() {
+                        for (pi, p) in d.plots.iter().enumerate() {
+                            ui.selectable_value(&mut self.sel, (fi, pi), format!("{} : {} · {}", d.file_name(), p.id, p.plotname));
+                        }
                     }
-                }
-            });
-            if ui.button("Plot").on_hover_text("Enter").clicked() {
+                })
+                .response
+                .on_hover_text("Plot the expression's names refer to");
+            let last = self.results.last().cloned();
+            let res_w = last.as_ref().map_or(0.0, |(_, r, _)| (r.chars().count().min(48) as f32 * 7.5 + 20.0).min(ui.available_width() * 0.4));
+            let w = (ui.available_width() - res_w - 70.0).max(120.0);
+            let r = ui.add(
+                TextEdit::singleline(&mut self.calc)
+                    .id_salt("calc_input")
+                    .font(TextStyle::Monospace)
+                    .desired_width(w)
+                    .hint_text("db20(v(out)/v(in))  ·  gain = v(out)/v(in)  ·  phaseMargin(v(out))  ·  cross(v(out), 0.5, 1, 'rise')"),
+            );
+            if ui.button(icon::ARROW_RIGHT).on_hover_text("Plot (Enter) · shift-Enter: new strip · ctrl-Enter: value only").clicked() {
                 mode = Some(PlotMode::Here);
             }
-            if ui.button("Plot in new strip").on_hover_text("shift-Enter").clicked() {
-                mode = Some(PlotMode::NewStrip);
+            if let Some((src, res, err)) = last {
+                let color = if err { Color32::from_rgb(255, 120, 120) } else { Color32::from_gray(220) };
+                let shown: String = if res.chars().count() > 48 { res.chars().take(47).collect::<String>() + "…" } else { res.clone() };
+                let l = ui
+                    .add(egui::Label::new(RichText::new(shown).monospace().color(color)).sense(Sense::click()))
+                    .on_hover_text(format!("{src}\n= {res}\n\nclick: copy · all results in the drawer (ctrl-J)"));
+                if l.clicked() {
+                    ui.ctx().copy_text(res);
+                }
             }
-            if ui.button("Evaluate").on_hover_text("ctrl-Enter: print the value without plotting").clicked() {
-                mode = Some(PlotMode::EvalOnly);
-            }
-            if ui.button("Functions…").clicked() {
-                self.show_funcs = true;
-            }
-            if ui.button("Clear results").clicked() {
-                self.results.clear();
-            }
+            input = Some(r);
         });
-        let r = ui.add(
-            TextEdit::singleline(&mut self.calc)
-                .id_salt("calc_input")
-                .font(TextStyle::Monospace)
-                .desired_width(f32::INFINITY)
-                .hint_text("db20(v(out)/v(in))   ·   gain = v(out)/v(in)   ·   phaseMargin(v(out))   ·   cross(v(out), 0.5, 1, 'rise')"),
-        );
+        let Some(r) = input else { return };
         if self.focus_calc {
             r.request_focus();
             self.focus_calc = false;
         }
         if r.has_focus() || r.lost_focus() {
-            let (enter, up, down, m) =
-                ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::ArrowUp), i.key_pressed(Key::ArrowDown), i.modifiers));
+            let (enter, up, down, esc, m) = ui.input(|i| {
+                (i.key_pressed(Key::Enter), i.key_pressed(Key::ArrowUp), i.key_pressed(Key::ArrowDown), i.key_pressed(Key::Escape), i.modifiers)
+            });
             if enter {
                 mode = Some(if m.command { PlotMode::EvalOnly } else if m.shift { PlotMode::NewStrip } else { PlotMode::Here });
                 r.request_focus();
             }
+            if esc {
+                r.surrender_focus();
+            }
             if (up || down) && !self.history.is_empty() {
                 let n = self.history.len();
                 let p = match (self.hist_pos, up) {
-                    (None, true) => n - 1,
-                    (None, false) => return,
-                    (Some(p), true) => p.saturating_sub(1),
-                    (Some(p), false) => (p + 1).min(n - 1),
+                    (None, true) => Some(n - 1),
+                    (None, false) => None,
+                    (Some(p), true) => Some(p.saturating_sub(1)),
+                    (Some(p), false) => Some((p + 1).min(n - 1)),
                 };
-                self.hist_pos = Some(p);
-                self.calc = self.history[p].clone();
+                if let Some(p) = p {
+                    self.hist_pos = Some(p);
+                    self.calc = self.history[p].clone();
+                }
             }
         }
-        // Completion of the identifier being typed.
+        // Completion of the identifier being typed, in a popup above the input.
         let prefix: String = self.calc.chars().rev().take_while(|c| c.is_alphanumeric() || *c == '_').collect::<Vec<_>>().into_iter().rev().collect();
         if prefix.len() >= 2 && r.has_focus() {
             let pl = prefix.to_ascii_lowercase();
@@ -1317,30 +1764,40 @@ impl App {
                     .map(|n| (n.to_string(), n.to_string())),
             );
             sugg.extend(self.def_order.iter().filter(|n| n.to_ascii_lowercase().starts_with(&pl)).map(|n| (n.clone(), n.clone())));
-            sugg.truncate(12);
+            sugg.truncate(10);
             if !sugg.is_empty() {
-                ui.horizontal_wrapped(|ui| {
-                    for (label, ins) in sugg {
-                        if ui.small_button(RichText::new(label).monospace()).clicked() {
-                            let keep = self.calc.len() - prefix.len();
-                            self.calc.truncate(keep);
-                            self.calc.push_str(&ins);
-                            self.focus_calc = true;
-                        }
-                    }
-                });
+                egui::Area::new(egui::Id::unique("calc_sugg"))
+                    .order(egui::Order::Foreground)
+                    .pivot(Align2::LEFT_BOTTOM)
+                    .fixed_pos(r.rect.left_top() - vec2(0.0, 2.0))
+                    .show(ui.ctx(), |ui| {
+                        egui::Frame::popup(ui.style()).show(ui, |ui| {
+                            for (label, ins) in sugg {
+                                if ui.selectable_label(false, RichText::new(label).monospace()).clicked() {
+                                    let keep = self.calc.len() - prefix.len();
+                                    self.calc.truncate(keep);
+                                    self.calc.push_str(&ins);
+                                    self.focus_calc = true;
+                                }
+                            }
+                        });
+                    });
             }
         }
         if let Some(m) = mode {
             self.submit(m);
         }
+    }
+
+    fn results_ui(&mut self, ui: &mut Ui) {
         let mut edit = None;
+        if self.results.is_empty() {
+            ui.label(RichText::new("Results of the calculator appear here. Scalars (bandwidth, cross, phaseMargin ...) print; waveforms plot.").small());
+        }
         egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
             for (src, res, err) in self.results.iter().rev() {
                 let color = if *err { Color32::from_rgb(255, 120, 120) } else { Color32::from_gray(210) };
-                let r = ui.add(
-                    egui::Label::new(RichText::new(format!("{src}\n    = {res}")).monospace().color(color)).sense(Sense::click()),
-                );
+                let r = ui.add(egui::Label::new(RichText::new(format!("{src}\n    = {res}")).monospace().color(color)).sense(Sense::click()));
                 let r = r.on_hover_text("click: copy result · right-click: edit expression");
                 if r.clicked() {
                     ui.ctx().copy_text(res.clone());
@@ -1421,14 +1878,51 @@ impl App {
     }
 
     fn hotkeys(&mut self, ctx: &egui::Context) {
+        // Window-level shortcuts work even while typing in the calculator.
+        let (o, b, j, t, w, pgup, pgdn) = ctx.input_mut(|i| {
+            use egui::{KeyboardShortcut as K, Modifiers as M};
+            (
+                i.consume_shortcut(&K::new(M::COMMAND, Key::O)),
+                i.consume_shortcut(&K::new(M::COMMAND, Key::B)),
+                i.consume_shortcut(&K::new(M::COMMAND, Key::J)),
+                i.consume_shortcut(&K::new(M::COMMAND, Key::T)),
+                i.consume_shortcut(&K::new(M::COMMAND, Key::W)),
+                i.consume_shortcut(&K::new(M::COMMAND, Key::PageUp)),
+                i.consume_shortcut(&K::new(M::COMMAND, Key::PageDown)),
+            )
+        });
+        if o {
+            self.open_dialog();
+        }
+        if b {
+            self.show_signals = !self.show_signals;
+        }
+        if j {
+            self.drawer = !self.drawer;
+        }
+        if t {
+            self.new_page(None);
+        }
+        if w && self.pages.len() > 1 {
+            self.close_page(self.page);
+        }
+        if pgup && self.page > 0 {
+            self.switch_page(self.page - 1);
+        }
+        if pgdn {
+            self.switch_page(self.page + 1);
+        }
         if ctx.egui_wants_keyboard_input() {
             return;
         }
         let (keys, m) = ctx.input(|i| {
-            let k: Vec<Key> = [Key::V, Key::H, Key::M, Key::A, Key::B, Key::D, Key::F, Key::N, Key::E, Key::R, Key::Delete, Key::F1, Key::F5, Key::Escape]
-                .into_iter()
-                .filter(|k| i.key_pressed(*k))
-                .collect();
+            let k: Vec<Key> = [
+                Key::V, Key::H, Key::M, Key::A, Key::B, Key::D, Key::F, Key::N, Key::E, Key::R, Key::Delete, Key::Backspace, Key::F1, Key::F5,
+                Key::Escape,
+            ]
+            .into_iter()
+            .filter(|k| i.key_pressed(*k))
+            .collect();
             (k, i.modifiers)
         });
         let hover = self.hover;
@@ -1438,14 +1932,13 @@ impl App {
                 Key::F5 if !self.netlist.trim().is_empty() => self.start_run(PathBuf::from(self.netlist.trim()), ctx),
                 Key::R if m.command => (0..self.data.len()).for_each(|i| self.reload(i)),
                 Key::F => self.fit(),
-                Key::N => {
-                    self.strips.push(Strip::default());
-                    self.cur_strip = self.strips.len() - 1;
-                }
+                Key::Backspace => self.zoom_back(),
+                Key::N => self.new_strip(),
                 Key::E => self.focus_calc = true,
                 Key::Escape => {
                     self.box_start = None;
                     self.selected = None;
+                    self.place = None;
                 }
                 Key::Delete => {
                     if let Some(id) = self.selected {
@@ -1454,58 +1947,89 @@ impl App {
                 }
                 Key::D if m.shift => self.markers.clear(),
                 Key::D => {
-                    if let Some(h) = hover {
-                        let rects = self.plot_rects.clone();
-                        let yvs: Vec<YView> = (0..self.strips.len()).map(|i| self.yview(i)).collect();
-                        if let Some(id) = self.hit_marker(h.pos, &rects, &yvs) {
-                            self.markers.retain(|m| m.id != id);
-                        }
+                    if let Some(id) = hover.and_then(|h| self.marker_at(h.pos)) {
+                        self.markers.retain(|m| m.id != id);
                     }
                 }
-                Key::V => {
-                    if let Some(h) = hover {
-                        self.new_marker("M", MKind::V { x: h.x, dom: self.dom(h.strip) });
-                    }
-                }
-                Key::H => {
-                    if let Some(h) = hover {
-                        self.new_marker("H", MKind::H { strip: h.strip, y: h.y });
-                    }
-                }
-                Key::M | Key::A | Key::B => {
-                    let Some(h) = hover else { continue };
-                    let Some(r) = self.plot_rects.get(h.strip).copied() else { continue };
-                    let yv = self.yview(h.strip);
-                    // Prefer the selected trace when it is in this strip.
-                    let sel = self.selected.and_then(|id| self.find_trace(id)).filter(|(s, _)| *s == h.strip).map(|(_, t)| (t.id, 0));
-                    let near = self.nearest_curve(h.strip, h.pos, r, &yv).map(|(id, k, _)| (id, k));
-                    let Some((trace, member)) = near.filter(|n| sel.is_none_or(|s| s.0 == n.0)).or(sel) else {
-                        self.status = "No trace under the pointer".into();
-                        continue;
+                Key::V | Key::H | Key::M | Key::A | Key::B => {
+                    let tool = match k {
+                        Key::V => Tool::V,
+                        Key::H => Tool::H,
+                        Key::A => Tool::A,
+                        Key::B => Tool::B,
+                        _ => Tool::P,
                     };
-                    let mut x = h.x;
-                    if k == Key::M && m.shift
-                        && let Some((s, _, c)) = self.curve_of(trace, member)
-                        && let Some(xv) = self.xview(s)
-                    {
-                        // Peak of the visible part.
-                        let (a, b) = (xv.x0.min(xv.x1), xv.x0.max(xv.x1));
-                        let mut best = (f64::NEG_INFINITY, x);
-                        for (xi, yi) in c.x.iter().zip(c.y.iter()) {
-                            if *xi >= a && *xi <= b && *yi > best.0 {
-                                best = (*yi, *xi);
-                            }
-                        }
-                        x = best.1;
-                    }
-                    let kind = MKind::P { trace, member, x };
-                    match k {
-                        Key::A => self.set_named_marker("A", kind),
-                        Key::B => self.set_named_marker("B", kind),
-                        _ => self.new_marker("P", kind),
+                    if let Some(h) = hover {
+                        self.place_marker(tool, h, k == Key::M && m.shift);
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+
+    fn marker_at(&self, p: Pos2) -> Option<u64> {
+        let yvs: Vec<YView> = (0..self.strips.len()).map(|i| self.yview(i)).collect();
+        self.hit_marker(p, &self.plot_rects, &yvs)
+    }
+
+    /// Put a marker at the pointer. Point markers snap to the selected trace if it
+    /// is in this strip, else the nearest one; `peak` moves it to the visible maximum.
+    fn place_marker(&mut self, tool: Tool, h: Hover, peak: bool) {
+        match tool {
+            Tool::V => return self.new_marker("M", MKind::V { x: h.x, dom: self.dom(h.strip) }),
+            Tool::H => return self.new_marker("H", MKind::H { strip: h.strip, y: h.y }),
+            _ => {}
+        }
+        let Some(r) = self.plot_rects.get(h.strip).copied() else { return };
+        let yv = self.yview(h.strip);
+        let sel = self.selected.and_then(|id| self.find_trace(id)).filter(|(s, _)| *s == h.strip).map(|(_, t)| (t.id, 0));
+        let near = self.nearest_curve(h.strip, h.pos, r, &yv).map(|(id, k, _)| (id, k));
+        let Some((trace, member)) = near.filter(|n| sel.is_none_or(|s| s.0 == n.0)).or(sel) else {
+            self.status = "No trace under the pointer".into();
+            return;
+        };
+        let mut x = h.x;
+        if peak
+            && let Some((s, _, c)) = self.curve_of(trace, member)
+            && let Some(xv) = self.xview(s)
+        {
+            let (a, b) = (xv.x0.min(xv.x1), xv.x0.max(xv.x1));
+            let mut best = (f64::NEG_INFINITY, x);
+            for (xi, yi) in c.x.iter().zip(c.y.iter()) {
+                if *xi >= a && *xi <= b && *yi > best.0 {
+                    best = (*yi, *xi);
+                }
+            }
+            x = best.1;
+        }
+        let kind = MKind::P { trace, member, x };
+        match tool {
+            Tool::A => self.set_named_marker("A", kind),
+            Tool::B => self.set_named_marker("B", kind),
+            _ => self.new_marker("P", kind),
+        }
+    }
+
+    /// Remember the zoom before a change, so "back" can restore it. Bursts (wheel,
+    /// drag) are one step: nothing is pushed within 0.7 s of the last push.
+    fn push_zoom(&mut self, burst: bool) {
+        if burst && self.zoom_pushed.elapsed() < Duration::from_millis(700) {
+            self.zoom_pushed = Instant::now();
+            return;
+        }
+        self.zoom_pushed = Instant::now();
+        self.zoom_hist.push((self.xv.clone(), self.strips.iter().map(|s| s.y_manual).collect()));
+        if self.zoom_hist.len() > 50 {
+            self.zoom_hist.remove(0);
+        }
+    }
+
+    fn zoom_back(&mut self) {
+        if let Some((xv, ys)) = self.zoom_hist.pop() {
+            self.xv = xv;
+            for (s, y) in self.strips.iter_mut().zip(ys) {
+                s.y_manual = y;
             }
         }
     }
@@ -1572,6 +2096,7 @@ impl App {
             let (scroll, shift) = ui.input(|i| (i.smooth_scroll_delta, i.modifiers.shift));
             let d = scroll.y + scroll.x;
             if d != 0.0 {
+                self.push_zoom(true);
                 let f = (-d as f64 * 0.003).exp();
                 if shift || p.x < plot.left() {
                     let yv = yvs[s];
@@ -1592,8 +2117,11 @@ impl App {
                 Some(id) if resp.drag_started_by(PointerButton::Primary) => Some(Drag::Marker(id)),
                 _ => Some(Drag::Pan),
             };
+            if matches!(self.drag, Some(Drag::Pan)) {
+                self.push_zoom(false);
+            }
             if let Some(s) = strip_at(start) {
-                self.cur_strip = s;
+                self.set_cur_strip(s);
             }
         }
         if resp.dragged_by(PointerButton::Primary) || resp.dragged_by(PointerButton::Middle) {
@@ -1635,7 +2163,7 @@ impl App {
         if resp.drag_stopped() {
             self.drag = None;
         }
-        // Right-drag box zoom; right-click zooms out.
+        // Right-drag box zoom; right-click opens the context menu.
         if resp.drag_started_by(PointerButton::Secondary) {
             self.box_start = resp.interact_pointer_pos().map(|p| p - resp.drag_delta());
         }
@@ -1644,6 +2172,7 @@ impl App {
             && let Some(s) = strip_at(a)
         {
             let r = rects[s];
+            self.push_zoom(false);
             if (b.x - a.x).abs() > 6.0 && a.x >= plot.left()
                 && let Some(v) = views.get_mut(&doms[s])
             {
@@ -1656,28 +2185,30 @@ impl App {
                 yvs[s] = YView { y0, y1 };
             }
         }
-        if resp.secondary_clicked()
-            && let Some(p) = pointer
-            && let Some(s) = strip_at(p)
-        {
-            if p.x < plot.left() {
-                let yv = yvs[s];
-                let c = 0.5 * (yv.y0 + yv.y1);
-                self.strips[s].y_manual = Some((c + (yv.y0 - c) * 2.0, c + (yv.y1 - c) * 2.0));
-            } else if let Some(v) = views.get_mut(&doms[s]) {
-                let at = v.from_px(p.x, rects[s]);
-                v.zoom(2.0, at);
+        if resp.secondary_clicked() {
+            self.menu_at = self.hover;
+            if let Some(h) = self.hover {
+                self.set_cur_strip(h.strip);
             }
         }
         if resp.clicked()
             && let Some(p) = pointer
         {
-            if let Some((_, id)) = self.legend_hits.iter().find(|(r, _)| r.contains(p)) {
+            if let (Some(tool), Some(h)) = (self.place, self.hover) {
+                self.set_cur_strip(h.strip);
+                self.place_marker(tool, h, false);
+                if !ui.input(|i| i.modifiers.shift) {
+                    self.place = None; // shift-click keeps placing
+                }
+            } else if let Some((_, id)) = self.legend_hits.iter().find(|(r, _)| r.contains(p)) {
                 self.selected = Some(*id);
             } else if let Some(s) = strip_at(p) {
-                self.cur_strip = s;
+                self.set_cur_strip(s);
                 self.selected = self.nearest_curve(s, p, rects[s], &yvs[s]).filter(|c| c.2 < 8.0).map(|c| c.0);
             }
+        }
+        if self.place.is_some() && pointer.is_some() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         }
         // Reject degenerate views (zoomed past float precision, log through zero).
         for (k, v) in views.iter_mut() {
@@ -1688,13 +2219,14 @@ impl App {
             }
         }
         self.xv = views;
+        self.plot_menu(&resp, &rects, &yvs);
         let yvs: Vec<YView> = (0..ns).map(|i| self.yview(i)).collect();
         let xvs: Vec<XView> = (0..ns).map(|s| view(&self.xv, s)).collect();
 
         // ---- drawing ----
         self.legend_hits.clear();
         for (s, r) in rects.iter().enumerate() {
-            plot::draw_axes(&painter, *r, &xvs[s], &yvs[s], labels[s], x_unit(&doms[s]), GRID, AXIS_TEXT);
+            plot::draw_axes(&painter, *r, &xvs[s], &yvs[s], labels[s], x_unit(&doms[s]), &self.strip_unit(s), GRID, AXIS_TEXT);
             if s == self.cur_strip && ns > 1 {
                 painter.rect_stroke(*r, 0.0, Stroke::new(1.5, SEL_STRIP), egui::StrokeKind::Outside);
             }
@@ -1744,7 +2276,101 @@ impl App {
             && plot.x_range().contains(hv.pos.x)
         {
             let r = rects[hv.strip];
-            painter.line_segment([pos2(hv.pos.x, r.top()), pos2(hv.pos.x, r.bottom())], Stroke::new(1.0, Color32::from_white_alpha(28)));
+            painter.line_segment([pos2(hv.pos.x, r.top()), pos2(hv.pos.x, r.bottom())], Stroke::new(1.0, Color32::from_white_alpha(70)));
+            for c in self.strips[hv.strip].traces.iter().flat_map(|t| &t.curves) {
+                if c.x.is_empty() || hv.x < c.x[0] || hv.x > c.x[c.x.len() - 1] {
+                    continue;
+                }
+                let py = yvs[hv.strip].to_px(c.y_at(hv.x), r);
+                if r.y_range().contains(py) {
+                    painter.circle_filled(pos2(hv.pos.x, py), 3.0, c.color);
+                }
+            }
+        }
+    }
+
+    /// Make strip s current; the calculator follows it to the plot its traces come from.
+    fn set_cur_strip(&mut self, s: usize) {
+        self.cur_strip = s;
+        if let Some(t) = self.strips.get(s).and_then(|s| s.traces.first())
+            && let Some(pi) = self.data.get(t.file).and_then(|d| d.plot(&t.plot))
+        {
+            self.sel = (t.file, pi);
+        }
+    }
+
+    fn plot_menu(&mut self, resp: &egui::Response, rects: &[Rect], yvs: &[YView]) {
+        let Some(h) = self.menu_at else { return };
+        let marker = self.hit_marker(h.pos, rects, yvs);
+        let near = rects.get(h.strip).and_then(|r| self.nearest_curve(h.strip, h.pos, *r, &yvs[h.strip])).filter(|c| c.2 < 12.0);
+        let near = near.and_then(|c| self.find_trace(c.0)).map(|(_, t)| (t.id, t.expr.clone()));
+        let mut tool = None;
+        let mut act = 0u8;
+        resp.context_menu(|ui| {
+            for (t, glyph, label) in [
+                (Tool::V, icon::LINE_VERTICAL, "Vertical marker here"),
+                (Tool::H, icon::LINE_SEGMENT, "Horizontal marker here"),
+                (Tool::P, icon::CROSSHAIR, "Point marker on nearest trace"),
+                (Tool::A, "A", "Set A here"),
+                (Tool::B, "B", "Set B here"),
+            ] {
+                if ui.button(format!("{glyph}  {label}")).clicked() {
+                    tool = Some(t);
+                    ui.close();
+                }
+            }
+            if marker.is_some() && ui.button(format!("{}  Delete this marker", icon::TRASH)).clicked() {
+                act = 1;
+                ui.close();
+            }
+            ui.separator();
+            if let Some((_, e)) = &near
+                && ui.button(format!("{}  Remove {}", icon::X, if e.len() > 32 { "trace" } else { e })).clicked()
+            {
+                act = 2;
+                ui.close();
+            }
+            if ui.button(format!("{}  Zoom out", icon::MAGNIFYING_GLASS_MINUS)).clicked() {
+                act = 3;
+                ui.close();
+            }
+            if ui.add_enabled(!self.zoom_hist.is_empty(), egui::Button::new(format!("{}  Zoom back", icon::ARROW_U_UP_LEFT))).clicked() {
+                act = 4;
+                ui.close();
+            }
+            if ui.button(format!("{}  Fit all", icon::CORNERS_OUT)).clicked() {
+                act = 5;
+                ui.close();
+            }
+            if self.strips[h.strip].y_manual.is_some() && ui.button(format!("{}  Auto Y for this strip", icon::ARROWS_OUT_LINE_VERTICAL)).clicked() {
+                act = 6;
+                ui.close();
+            }
+        });
+        if let Some(t) = tool {
+            self.place_marker(t, h, false);
+        }
+        match act {
+            1 => self.markers.retain(|m| Some(m.id) != marker),
+            2 => {
+                if let Some((id, _)) = near {
+                    self.remove_trace(id);
+                }
+            }
+            3 => {
+                self.push_zoom(false);
+                let d = self.dom(h.strip);
+                if let Some(v) = self.xv.get_mut(&d) {
+                    v.zoom(2.0, h.x);
+                }
+            }
+            4 => self.zoom_back(),
+            5 => self.fit(),
+            6 => {
+                self.push_zoom(false);
+                self.strips[h.strip].y_manual = None;
+            }
+            _ => {}
         }
     }
 
@@ -1760,6 +2386,16 @@ impl App {
                         }
                         let px = xvs[s].to_px(x, *r);
                         if !r.x_range().contains(px) {
+                            // Off screen: a tag at the edge it lies beyond.
+                            if first {
+                                let (at, anchor, txt) = if px < r.left() {
+                                    (pos2(r.left() + 2.0, r.bottom() - 2.0), Align2::LEFT_BOTTOM, format!("< {}", m.name))
+                                } else {
+                                    (pos2(r.right() - 2.0, r.bottom() - 2.0), Align2::RIGHT_BOTTOM, format!("{} >", m.name))
+                                };
+                                plot::text_bg(painter, at, anchor, &txt, MARKER.gamma_multiply(0.7));
+                                first = false;
+                            }
                             continue;
                         }
                         plot::dashed_v(painter, px, *r, MARKER);
@@ -1784,7 +2420,7 @@ impl App {
                                 while placed.iter().any(|q| (q.center().y - at.y).abs() < 13.0) {
                                     at.y += 13.0;
                                 }
-                                placed.push(plot::text_bg(painter, at, Align2::LEFT_CENTER, &eng(y, ""), c.color));
+                                placed.push(plot::text_bg(painter, at, Align2::LEFT_CENTER, &eng(y, &t.unit), c.color));
                             }
                         }
                     }
@@ -1798,7 +2434,7 @@ impl App {
                     }
                     let unit = x_unit(&doms[strip]);
                     plot::dashed_h(painter, py, *r, MARKER);
-                    plot::text_bg(painter, pos2(r.right() - 3.0, py - 3.0), Align2::RIGHT_BOTTOM, &format!("{} {}", m.name, eng(y, "")), MARKER);
+                    plot::text_bg(painter, pos2(r.right() - 3.0, py - 3.0), Align2::RIGHT_BOTTOM, &format!("{} {}", m.name, eng(y, &self.strip_unit(strip))), MARKER);
                     for t in &self.strips[strip].traces {
                         for c in &t.curves {
                             for xc in crate::meas::crossings(&c.x, &c.y, y, crate::meas::Edge::Either).into_iter().take(12) {
@@ -1824,7 +2460,7 @@ impl App {
                     let col = if is_ab { Color32::from_rgb(255, 230, 90) } else { MARKER };
                     painter.circle_filled(p, 4.0, c.color);
                     painter.circle_stroke(p, 6.0, Stroke::new(1.5, col));
-                    let txt = format!("{} ({}, {})", m.name, eng(*x, x_unit(&t.xname)), eng(y, ""));
+                    let txt = format!("{} ({}, {})", m.name, eng(*x, x_unit(&t.xname)), eng(y, &t.unit));
                     plot::text_bg(painter, p + vec2(8.0, -8.0), Align2::LEFT_BOTTOM, &txt, col);
                 }
             }
@@ -1877,5 +2513,26 @@ impl Node {
         for &i in &self.leaves {
             leaf(ui, i);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sessions_before_tabs_still_load() {
+        let old = r#"{"files":["a.raw"],"trace_files":[[0]],"strips":[{"traces":[{"id":1,"expr":"v(out)","plot":"tran1","color":0}]}],
+            "defs":[],"markers":[{"id":2,"name":"M1","kind":{"V":{"x":1e-6,"dom":"time"}}}],"xv":{},"netlist":"","next_id":3}"#;
+        let s: Session = serde_json::from_str(old).unwrap();
+        assert!(s.pages.is_empty());
+        assert_eq!((s.strips.len(), s.markers.len(), s.trace_files[0][0]), (1, 1, 0));
+        // New sessions keep pages and per-trace files, and drop the legacy fields.
+        let page = Page { name: "P".into(), strips: s.strips.clone(), markers: s.markers.clone(), ..Default::default() };
+        let new = Session { files: s.files, pages: vec![page], page: 0, defs: vec![], netlist: String::new(), next_id: 3, ..Default::default() };
+        let text = serde_json::to_string(&new).unwrap();
+        assert!(!text.contains("trace_files") && text.contains("\"file\":0"));
+        let back: Session = serde_json::from_str(&text).unwrap();
+        assert_eq!((back.pages.len(), back.pages[0].strips[0].traces[0].file, back.pages[0].markers.len()), (1, 0, 1));
     }
 }

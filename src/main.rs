@@ -104,6 +104,7 @@ fn calc(args: &[String]) -> Result<()> {
         if let Some(n) = name {
             defs.insert(n.to_ascii_lowercase(), e.to_string());
         }
+        let unit = ngmog::expr::units::unit_of(e, &data[0].plots[plot], &defs);
         if csv && v.is_wave() {
             for (label, w) in v.curves() {
                 println!("# {src} {label}");
@@ -117,9 +118,9 @@ fn calc(args: &[String]) -> Result<()> {
                 }
             }
         } else if let Value::F(_) = v {
-            println!("{src} =\n{v}");
+            println!("{src} =\n{}", v.show(&unit));
         } else {
-            println!("{src} = {v}");
+            println!("{src} = {}", v.show(&unit));
         }
     }
     if failed > 0 {

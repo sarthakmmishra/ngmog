@@ -87,6 +87,13 @@ fn alias(name: &str) -> &str {
     }
 }
 
+/// Canonical (lowercase, de-aliased) function name.
+pub fn canonical(name: &str) -> &'static str {
+    let l = name.to_ascii_lowercase();
+    let a = alias(&l);
+    FUNCS.iter().find(|f| f.0 == a).map_or("", |f| f.0)
+}
+
 pub fn is_func(name: &str) -> bool {
     let l = name.to_ascii_lowercase();
     let a = alias(&l);
@@ -472,7 +479,9 @@ fn call1(name: &str, sig: &str, a: Vec<Value>) -> Result<Value> {
                         t
                     }
                 }
-                "overshoot" => some(meas::overshoot(&y), "step")?,
+                "overshoot" => Value::real(
+                    meas::overshoot(&y).ok_or_else(|| anyhow!("no step from the first to the last value; clip() the wave to one edge"))?,
+                ),
                 "settlingtime" => {
                     let tol = num(&a, 1, Some(2.0), sig)?;
                     let t0 = num(&a, 2, Some(x[0]), sig)?;

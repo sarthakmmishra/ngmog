@@ -199,10 +199,11 @@ pub fn duty_cycle(x: &[f64], y: &[f64]) -> Option<f64> {
 pub fn overshoot(y: &[f64]) -> Option<f64> {
     let (&y0, &y1) = (y.first()?, y.last()?);
     let step = y1 - y0;
-    if step == 0.0 {
+    let (lo, hi) = levels(y);
+    // A pulse train starts and ends near the same level: no step to overshoot.
+    if step == 0.0 || step.abs() <= 0.3 * (hi - lo) {
         return None;
     }
-    let (lo, hi) = levels(y);
     let peak = if step > 0.0 { hi - y1 } else { y1 - lo };
     Some(100.0 * peak.max(0.0) / step.abs())
 }
