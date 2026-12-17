@@ -7,7 +7,6 @@ description = "Waveform viewer and calculator for ngspice raw files"
 [dependencies]
 anyhow = "1"
 eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
-egui_extras = "0.38"
 notify = "9"
 num-complex = "0.4"
 png = "0.18"

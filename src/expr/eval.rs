@@ -61,7 +61,7 @@ pub fn fmt_scalar(c: Complex64) -> String {
         crate::fmt::eng_digits(c.re, "", 6)
     } else {
         format!(
-            "{} {} j{}  (|{}| ∠{}°)",
+            "{} {} j{}  (mag {}, phase {}°)",
             crate::fmt::eng_digits(c.re, "", 6),
             if c.im < 0.0 { "-" } else { "+" },
             crate::fmt::eng_digits(c.im.abs(), "", 6),

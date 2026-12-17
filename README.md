@@ -1,0 +1,112 @@
+# ngmog
+
+A waveform viewer and calculator for ngspice raw files, written in Rust (egui).
+
+```sh
+cargo build --release
+target/release/ngmog out.raw [more.raw ...]     # view raw files
+target/release/ngmog deck.cir                   # run ngspice, then view what it wrote
+target/release/ngmog info out.raw               # list plots and vectors
+target/release/ngmog calc ac.raw 'phaseMargin(v(out))' 'bandwidth(v(out))'
+target/release/ngmog calc tran.raw -p tran1 --csv 'deriv(v(out))'
+```
+
+## What it reads
+
+- Binary and ASCII raw files, real (tran, dc, op) and complex (ac, noise, sp).
+- **Every plot in a file**: `set appendwrite` + several `write`s gives one file with
+  op1, ac1, tran1 ... all browsable.
+- **Sweep families**: consecutive plots with the same vectors (`foreach` / `alter`
+  loops) become one plot with several runs; a nested `.dc` sweep is split where the
+  inner sweep restarts and each run is labelled by the outer source (`v(g)=1.5`).
+- Files cut short while ngspice is still writing load the points that are there.
+
+## Running ngspice
+
+Type or browse a netlist in the top bar and press **Run ngspice** (F5).
+A deck without a `.control` block is run as `ngspice -b -r <deck>.raw <deck>`;
+a deck with one is run as `ngspice -b <deck>` and every `.raw` it wrote is loaded.
+Output goes to the *ngspice log* tab. Note that ngspice skips `.meas` when `-r`
+is used — use the calculator instead, or write the raw from a `.control` block.
+
+Open raw files are watched: re-running a simulation anywhere reloads them, keeping
+traces, markers and definitions (traces are re-bound by name).
+
+## Plotting
+
+Click a signal to plot it in the current strip (AC signals as dB20), shift-click for a
+new strip, right-click for phase / magnitude / real / imag / Bode / derivative.
+Strips stack vertically; strips with the same sweep variable share an X axis, so a
+transient and an AC analysis can be on screen together. Log frequency axes come from
+the raw file.
+
+| | |
+|---|---|
+| wheel | zoom X about the pointer |
+| shift-wheel, or wheel over the Y labels | zoom Y of that strip |
+| left- or middle-drag | pan |
+| right-drag / right-click | box zoom / zoom out 2x |
+| F | fit all |
+| click trace or legend, Del | select, remove |
+| N | new strip |
+
+## Markers
+
+| key | marker |
+|---|---|
+| V | vertical marker: value of every trace in its strips |
+| H | horizontal marker: every crossing of that level |
+| M / shift-M | point marker on the nearest (or selected) trace / at its visible peak |
+| A, B | reference and delta point markers: Δx, Δy, slope (per decade on log axes) |
+| drag | move a marker (point markers slide along their trace) |
+| D / shift-D | delete the marker under the pointer / all markers |
+
+The *Markers* tab lists every reading; **Copy table** puts it on the clipboard as TSV.
+
+## Calculator
+
+Type an expression in the *Calculator* tab. Enter plots a waveform (shift-Enter in a
+new strip) or prints a number; ctrl-Enter only prints. Up/Down recall history.
+`name = expr` defines a signal that can be used in other expressions and is listed
+under *Definitions*; `name =` deletes it.
+
+- Names: `v(out)`, `i(vdd)`, `v(a,b)`, bare node names, `v1#branch`, `"odd name"`,
+  another plot `ac1:v(out)`, another file `"run2.raw:tran1:v(out)"`.
+- Numbers take SPICE suffixes: `2.2u`, `10meg`, `1k`. Phase is in degrees.
+- Waves on different grids are interpolated onto the union of their samples.
+- On a sweep family every function applies per run; scalar results print per run.
+- Measurements are time-weighted on the exact samples, matching ngspice `.meas`.
+
+Functions (see *Help ▸ Calculator functions* in the app):
+
+| group | functions |
+|---|---|
+| math | `abs sqrt exp ln log10 log sin cos tan atan pow min max` |
+| complex | `mag db20 (db, vdb) db10 phase (ph, vp) phaseUnwrap (cph) real imag conj` |
+| transforms | `deriv integ clip shift sample xval fft thd` |
+| measures | `ymax ymin xmax xmin pp avg rms integral value cross ncross delay riseTime fallTime slewRate overshoot settlingTime frequency period dutyCycle` |
+| AC | `bandwidth unityGainFreq (ugf) phaseMargin gainMargin gainAt` |
+
+Examples:
+
+```
+db20(v(out)/v(in))
+phaseMargin(v(out))                       # v(out) = loop gain
+cross(v(out), 0.5, 1, 'rise') - cross(v(in), 0.5, 1, 'rise')
+delay(v(clk), v(q))
+riseTime(clip(v(out), 1u, 3u), 10, 90)
+db20(fft(clip(v(out), 10u, 20u)))
+thd(clip(v(out), 10u, 20u), 1meg)
+p = v(vdd) * -i(vdd)
+```
+
+## Sessions
+
+Traces, strips, markers, definitions and zoom are saved on exit to
+`<first file>.raw.ngmog.json` and restored when that file is opened again
+(*File ▸ Save session* saves now).
+
+## Tests
+
+`cargo test`. `tests/data/gen.sh` regenerates the raw files and the ngspice `.meas`
+reference logs that the calculator tests compare against.
