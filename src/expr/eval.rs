@@ -131,20 +131,29 @@ pub struct Ctx<'a> {
 /// many times (or by a chain of others) is computed once.
 type Memo = RefCell<HashMap<String, Value>>;
 
+/// Nodes deep one evaluation may go: inside a 2 MB thread stack even in a debug build.
+pub(crate) const MAX_DEPTH: usize = 400;
+
 impl Ctx<'_> {
     pub fn eval_str(&self, src: &str) -> Result<Value> {
         self.eval_depth(src, 0, &Memo::default())
     }
 
     fn eval_depth(&self, src: &str, depth: usize, memo: &Memo) -> Result<Value> {
-        if depth > 32 {
-            bail!("definitions nest too deep (recursive?)");
+        // `depth` counts every nested node, definitions included: a chain of long
+        // definitions must not overflow the stack any more than one long expression.
+        if depth > MAX_DEPTH {
+            bail!("expression nests too deeply (a recursive definition?)");
         }
         let e = parse(src, &funcs::is_func)?;
         self.eval(&e, depth, memo)
     }
 
     fn eval(&self, e: &Expr, depth: usize, memo: &Memo) -> Result<Value> {
+        if depth > MAX_DEPTH {
+            bail!("expression nests too deeply (a recursive definition?)");
+        }
+        let depth = depth + 1;
         Ok(match e {
             Expr::Num(v) => Value::real(*v),
             Expr::Str(s) => Value::Str(s.clone()),
@@ -364,6 +373,8 @@ fn op_re(op: char, a: f64, b: f64) -> f64 {
         '-' => a - b,
         '*' => a * b,
         '/' => a / b,
+        '<' => a.min(b), // min() and max() only: not operators of the language
+        '>' => a.max(b),
         _ => a.powf(b),
     }
 }

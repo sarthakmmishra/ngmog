@@ -8,6 +8,7 @@ use ngmog::expr::{Ctx, Value};
 const USAGE: &str = "\
 usage:
   ngmog [file.raw | netlist.cir ...]          open the viewer
+        [--listen[=PORT]]                     and take xschem commands on 127.0.0.1:2020
   ngmog info <file.raw>                       list plots and vectors
   ngmog calc <file.raw> [-p plot] [--csv] <expr>...
                                               evaluate expressions (e.g. 'bandwidth(v(out))')

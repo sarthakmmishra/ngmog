@@ -159,14 +159,22 @@ fn parse_one(
         bail!("plot '{plotname}': {} variables listed, header says {n_vars}", vars.len());
     }
     let mut truncated = false;
+    // ngspice writes "No. Points: 0" while the run is going and fixes it at the end:
+    // then the count is unknown and the data runs to the next plot or the end of file.
+    let running = n_points == 0;
     let cols;
     if binary {
         let stride = n_vars * if complex { 16 } else { 8 };
-        let avail = (bytes.len() - pos) / stride;
-        if avail < n_points {
+        let mut avail = (bytes.len() - pos) / stride;
+        if running {
+            // Stop at another plot's header, should one follow.
+            let next = bytes[pos..].windows(7).position(|w| w == b"Title: ").unwrap_or(bytes.len() - pos);
+            avail = avail.min(next / stride);
+        }
+        if avail < n_points || running {
             truncated = true;
         }
-        let mut np = n_points.min(avail);
+        let mut np = if running { avail } else { n_points.min(avail) };
         // ngspice can write more points than "No. Points" says (seen with
         // `.options interp`): whole trailing points that are not another plot's
         // header belong to this plot.
@@ -194,13 +202,17 @@ fn parse_one(
     } else {
         // "<idx>\t<v0>\n\t<v1>\n..." ; complex values are "re,im".
         // "No. Points" is untrusted: never reserve more than the bytes left could hold.
-        let cap = n_points.min((bytes.len() - pos) / (2 * n_vars));
+        let cap = if running { 0 } else { n_points.min((bytes.len() - pos) / (2 * n_vars)) };
         let mut re: Vec<Vec<f64>> = vec![Vec::with_capacity(cap); n_vars];
         let mut im: Vec<Vec<f64>> = if complex { vec![Vec::with_capacity(cap); n_vars] } else { vec![] };
         let mut tokens_read = 0usize;
-        let total = n_points.saturating_mul(n_vars);
+        let total = if running { usize::MAX } else { n_points.saturating_mul(n_vars) };
         while tokens_read < total && pos < bytes.len() {
             let (line, next) = line_at(bytes, pos);
+            // A last line without its newline is still being written: "3.4" of "3.4567e-09".
+            if next == bytes.len() && !bytes.ends_with(b"\n") {
+                break;
+            }
             let t = line.trim();
             if t.is_empty() {
                 pos = next;
@@ -228,7 +240,7 @@ fn parse_one(
             }
         }
         let np = tokens_read / n_vars;
-        truncated = np < n_points;
+        truncated = running || np < n_points;
         cols = (0..n_vars)
             .map(|v| {
                 re[v].truncate(np);

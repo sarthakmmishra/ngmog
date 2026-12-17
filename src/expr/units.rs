@@ -27,7 +27,7 @@ pub fn kind_unit(kind: &str) -> &'static str {
 }
 
 fn unit(e: &Expr, p: &PlotData, defs: &HashMap<String, String>, depth: usize) -> String {
-    if depth > 32 {
+    if depth > super::eval::MAX_DEPTH {
         return String::new();
     }
     let u = |e: &Expr| unit(e, p, defs, depth + 1);
@@ -77,7 +77,10 @@ fn name_unit(name: &str, p: &PlotData, defs: &HashMap<String, String>, depth: us
         Some(i) => &name[name[..i].rfind(':').map_or(0, |c| c + 1)..],
         None => name.rsplit(':').next().unwrap_or(name),
     };
-    if let Some(src) = defs.get(&bare.to_ascii_lowercase()) {
+    // Only a bare name is a definition, as in eval: `tran1:x` is a vector of that plot.
+    if bare.len() == name.len()
+        && let Some(src) = defs.get(&bare.to_ascii_lowercase())
+    {
         return parse(src, &funcs::is_func).map(|e| unit(&e, p, defs, depth + 1)).unwrap_or_default();
     }
     let idx = p.var_index(bare).or_else(|| p.var_index(&format!("v({bare})")));

@@ -109,3 +109,30 @@ fn descending_sweep_stored_ascending() {
     let x = &d.plots[0].members[0].x;
     assert_eq!((x[0], x[x.len() - 1]), (0.0, 5.0));
 }
+
+/// While ngspice runs, the last plot's header says "No. Points: 0" and the file grows.
+fn running(name: &str, cut: usize) -> Vec<u8> {
+    let b = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(name)).unwrap();
+    let s = String::from_utf8_lossy(&b);
+    let at = s.rfind("No. Points: ").unwrap() + "No. Points: ".len();
+    let end = at + s[at..].find('\n').unwrap();
+    let mut out = b[..at].to_vec();
+    out.push(b'0');
+    out.extend_from_slice(&b[end..b.len() - cut]);
+    out
+}
+
+#[test]
+fn running_binary_reads_what_is_there() {
+    let plots = ngmog::raw::parse(&running("rc_step.raw", 13)).unwrap();
+    assert_eq!(plots[0].n_points(), 2035); // the last point is cut: whole points only
+}
+
+#[test]
+fn running_ascii_reads_what_is_there() {
+    let last = |b: &[u8]| ngmog::raw::parse(b).unwrap().last().unwrap().n_points();
+    let full = last(&running("ascii.raw", 0));
+    assert_eq!(full, 308);
+    // Cut in the middle of the last number: that point is left out, not misread or an error.
+    assert_eq!(last(&running("ascii.raw", 5)), 307);
+}

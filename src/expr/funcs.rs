@@ -110,10 +110,10 @@ fn alias(name: &str) -> &str {
     }
 }
 
-/// Canonical (lowercase, de-aliased) function name.
 /// X variable of eye() curves: time within one unit interval.
 pub const EYE_X: &str = "time in UI";
 
+/// Canonical (lowercase, de-aliased) function name.
 pub fn canonical(name: &str) -> &'static str {
     let l = name.to_ascii_lowercase();
     let a = alias(&l);
@@ -308,9 +308,27 @@ fn is_complex(v: &Value) -> bool {
     }
 }
 
-fn ac_only(w: &Wave, name: &str) -> Result<()> {
+fn ac_only(w: &Wave) -> Result<()> {
     if !w.xname.eq_ignore_ascii_case("frequency") {
-        bail!("{name}() needs an AC waveform over frequency, got one over {}", w.xname);
+        bail!("needs an AC waveform over frequency, got one over {}", w.xname);
+    }
+    Ok(())
+}
+
+/// Margins need the phase, which only the complex AC data has.
+fn complex_only(w: &Wave) -> Result<()> {
+    if !w.y.is_complex() {
+        bail!("needs the complex loop gain (e.g. v(out)), not mag(), db20() or phase() of it");
+    }
+    Ok(())
+}
+
+/// Gain functions take a magnitude (or complex) wave: values at or below zero mean dB or phase.
+fn not_db(w: &Wave) -> Result<()> {
+    if let Y::Re(y) = &w.y
+        && y.iter().any(|v| *v <= 0.0)
+    {
+        bail!("needs the complex wave or its mag(); this one has values ≤ 0 (dB or phase?)");
     }
     Ok(())
 }
@@ -329,7 +347,9 @@ fn clip_wave(w: &Wave, x1: f64, x2: f64) -> Result<Wave> {
         return Ok(slice_wave(w, a, b));
     }
     let mut x = vec![lo];
-    x.extend(w.x[..n].iter().copied().filter(|&v| v > lo && v < hi));
+    // Only the samples inside: eye() clips once per unit interval of a long wave.
+    let (a, b) = (w.x[..n].partition_point(|&v| v <= lo), w.x[..n].partition_point(|&v| v < hi));
+    x.extend_from_slice(&w.x[a..b.max(a)]);
     x.push(hi);
     let x: Arc<[f64]> = x.into();
     Ok(Wave { y: resample(w, &x), x, ..w.clone() })
@@ -484,13 +504,8 @@ fn call1(name: &str, sig: &str, a: Vec<Value>) -> Result<Value> {
             if a.iter().any(is_complex) {
                 bail!("needs real values; take mag(), db20(), real() or phase() first");
             }
-            let pick_max = name == "max";
-            // min/max(a,b) = (a+b ∓ |a-b|)/2, which works for every number/wave combination.
-            let sum = super::eval::binop('+', a[0].clone(), a[1].clone())?;
-            let diff = super::eval::binop('-', a[0].clone(), a[1].clone())?;
-            let ad = project(&diff, |c| c.re.abs(), sig)?;
-            let s = super::eval::binop(if pick_max { '+' } else { '-' }, project(&sum, |c| c.re, sig)?, ad)?;
-            super::eval::binop('*', s, Value::real(0.5))?
+            // binop aligns waves and handles every number/wave combination; '<' and '>' are min and max.
+            super::eval::binop(if name == "max" { '>' } else { '<' }, a[0].clone(), a[1].clone())?
         }
         "phaseunwrap" => {
             let w = wave(&a, 0, sig)?;
@@ -756,10 +771,6 @@ fn call1(name: &str, sig: &str, a: Vec<Value>) -> Result<Value> {
                         bail!("needs real waveforms; take mag() or db20() first");
                     }
                     let (bx, by) = xy(&b);
-                    let mid = |y: &[f64]| {
-                        let (lo, hi) = meas::argminmax(y).unwrap_or((0, 0));
-                        0.5 * (y[lo] + y[hi])
-                    };
                     let la = num(&a, 2, Some(mid(&y)), sig)?;
                     let lb = num(&a, 3, Some(mid(&by)), sig)?;
                     let na = num(&a, 4, Some(1.0), sig)? as i64;
@@ -795,7 +806,8 @@ fn call1(name: &str, sig: &str, a: Vec<Value>) -> Result<Value> {
                 "period" => some(meas::period(&x, &y), "period")?,
                 "dutycycle" => some(meas::duty_cycle(&x, &y), "period")?,
                 "bandwidth" => {
-                    ac_only(&w, name)?;
+                    ac_only(&w)?;
+                    not_db(&w)?;
                     let drop = num(&a, 1, Some(10.0 * 2f64.log10()), sig)?;
                     let kind = match a.get(2) {
                         None => "low".to_string(),
@@ -832,18 +844,21 @@ fn call1(name: &str, sig: &str, a: Vec<Value>) -> Result<Value> {
                     }
                 }
                 "unitygainfreq" => {
-                    ac_only(&w, name)?;
+                    ac_only(&w)?;
+                    not_db(&w)?;
                     some(ugf(&w), "unity-gain crossing")?
                 }
                 "phasemargin" => {
-                    ac_only(&w, name)?;
+                    ac_only(&w)?;
+                    complex_only(&w)?;
                     let ph = loop_phase(&w, "phaseMargin")?;
                     let fu = ugf(&w).ok_or_else(|| anyhow!("no unity-gain crossing"))?;
                     let pm = 180.0 + meas::value_at(&x, &ph, fu);
-                    Value::real(pm - 360.0 * ((pm + 180.0) / 360.0).floor())
+                    Value::real(pm - 360.0 * ((pm - 180.0) / 360.0).ceil()) // into (-180°, 180°]
                 }
                 "gainmargin" => {
-                    ac_only(&w, name)?;
+                    ac_only(&w)?;
+                    complex_only(&w)?;
                     let ph = loop_phase(&w, "gainMargin")?;
                     let f180 = meas::cross(&x, &ph, -180.0, 1, Edge::Either).ok_or_else(|| anyhow!("phase never reaches -180°"))?;
                     // Interpolate in dB, like ngspice .meas on vdb().

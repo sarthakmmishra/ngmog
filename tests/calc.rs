@@ -235,3 +235,54 @@ fn infile_compares_two_runs() {
     assert_eq!(c.re, 0.0);
     assert!(ctx.eval_str("infile(3, v(out))").is_err());
 }
+
+#[test]
+fn min_max_exact_and_suffix_chars() {
+    assert_eq!(num("rc_step.raw", "min(1, 1e-17)"), 1e-17);
+    assert_eq!(num("rc_step.raw", "max(1e308, 1e308)"), 1e308);
+    assert_eq!(num("rc_step.raw", "1µ*2"), 2e-6); // µ is one character, not two bytes
+    close(num("rc_step.raw", "3µ-1"), -0.999997, 1e-12);
+}
+
+#[test]
+fn margins_refuse_magnitude_or_db() {
+    let d = Dataset::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/opamp_ac.raw")).unwrap();
+    let data = [d];
+    let defs = HashMap::new();
+    let ctx = Ctx { data: &data, file: 0, plot: 0, defs: &defs };
+    for e in ["phaseMargin(mag(v(out)))", "gainMargin(db20(v(out)))", "unityGainFreq(db20(v(out)))", "bandwidth(db20(v(out)))"] {
+        assert!(ctx.eval_str(e).is_err(), "{e} should be refused");
+    }
+    close(num("opamp_ac.raw", "phaseMargin(v(out))"), 14.4764, 1e-4);
+}
+
+#[test]
+fn deep_definitions_are_refused_not_overflowed() {
+    let d = Dataset::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/rc_step.raw")).unwrap();
+    let data = [d];
+    // Each definition is a 100-term sum of the previous: 3000 nodes deep in all.
+    let mut defs = HashMap::from([("e0".to_string(), "v(out)".to_string())]);
+    for k in 1..=30 {
+        defs.insert(format!("e{k}"), vec![format!("e{}", k - 1); 100].join("+"));
+    }
+    defs.insert("loop".into(), "loop + 1".into());
+    let ctx = Ctx { data: &data, file: 0, plot: 0, defs: &defs };
+    for src in ["ymax(e30)", "loop"] {
+        let e = ctx.eval_str(src).unwrap_err().to_string();
+        assert!(e.contains("nests too deeply"), "{src}: {e}");
+    }
+    ctx.eval_str("ymax(e2)").unwrap();
+}
+
+#[test]
+fn deepest_allowed_fits_a_test_thread() {
+    let d = Dataset::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/rc_step.raw")).unwrap();
+    let data = [d];
+    let defs = HashMap::new();
+    let ctx = Ctx { data: &data, file: 0, plot: 0, defs: &defs };
+    // Right at the cap, on a 2 MB test-thread stack (the GUI thread has 8 MB).
+    let src = format!("ymax({})", vec!["v(out)"; 395].join("+"));
+    ctx.eval_str(&src).unwrap();
+    let src = format!("ymax({})", vec!["v(out)"; 420].join("+"));
+    assert!(ctx.eval_str(&src).unwrap_err().to_string().contains("nests too deeply"));
+}

@@ -350,8 +350,8 @@ impl App {
         self.draw_markers(&painter, &rects, &yvs, &xvs, &doms);
         if let Some(path) = self.svg_out.take() {
             // Everything above is on the painter's layer now: write it out as vectors.
-            let shapes: Vec<egui::Shape> = ui.ctx().graphics(|g| g.get(painter.layer_id()).map(|l| l.all_entries().map(|c| c.shape.clone()).collect()).unwrap_or_default());
-            let svg = crate::svg::from_shapes(shapes.iter(), area, self.th().bg);
+            let shapes: Vec<(Rect, egui::Shape)> = ui.ctx().graphics(|g| g.get(painter.layer_id()).map(|l| l.all_entries().map(|c| (c.clip_rect, c.shape.clone())).collect()).unwrap_or_default());
+            let svg = crate::svg::from_shapes(shapes.iter().map(|(c, s)| (*c, s)), area, self.th().bg);
             self.status = match std::fs::write(&path, svg) {
                 Ok(()) => format!("Saved {}", path.display()),
                 Err(e) => format!("SVG export failed: {e}"),

@@ -24,8 +24,9 @@ fn esc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
-/// The shapes that lie inside `area`, as an SVG document with `bg` behind them.
-pub fn from_shapes<'a>(shapes: impl Iterator<Item = &'a Shape>, area: Rect, bg: Color32) -> String {
+/// The shapes that lie inside `area`, each with the clip rect it was painted with,
+/// as an SVG document with `bg` behind them.
+pub fn from_shapes<'a>(shapes: impl Iterator<Item = (Rect, &'a Shape)>, area: Rect, bg: Color32) -> String {
     let (w, h) = (area.width(), area.height());
     let mut out = format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w:.0}" height="{h:.0}" viewBox="{:.1} {:.1} {w:.1} {h:.1}" font-family="monospace">
@@ -37,20 +38,47 @@ pub fn from_shapes<'a>(shapes: impl Iterator<Item = &'a Shape>, area: Rect, bg: 
         area.top(),
         rgb(bg)
     );
-    let inside = area.expand(2.0);
-    for s in shapes {
-        shape(&mut out, s, inside);
+    // Consecutive shapes that share a clip share one clipped group.
+    let mut clips: Vec<Rect> = Vec::new();
+    let mut open: Option<Rect> = None;
+    for (clip, s) in shapes {
+        let clip = clip.intersect(area);
+        if !clip.is_positive() || !clip.intersects(s.visual_bounding_rect()) {
+            continue;
+        }
+        if open != Some(clip) {
+            if open.is_some() {
+                out.push_str("</g>\n");
+            }
+            let id = clips.iter().position(|c| *c == clip).unwrap_or_else(|| {
+                clips.push(clip);
+                let _ = writeln!(
+                    out,
+                    r#"<clipPath id="c{}"><rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}"/></clipPath>"#,
+                    clips.len() - 1,
+                    clip.left(),
+                    clip.top(),
+                    clip.width(),
+                    clip.height()
+                );
+                clips.len() - 1
+            });
+            let _ = writeln!(out, r#"<g clip-path="url(#c{id})">"#);
+            open = Some(clip);
+        }
+        shape(&mut out, s, area);
+    }
+    if open.is_some() {
+        out.push_str("</g>\n");
     }
     out.push_str("</svg>\n");
     out
 }
 
 fn shape(out: &mut String, s: &Shape, area: Rect) {
-    if !area.intersects(s.visual_bounding_rect()) || !area.contains_rect(s.visual_bounding_rect().shrink(0.5)) {
-        // Only what lies inside the plot: panel backgrounds and other widgets are left out.
-        if !matches!(s, Shape::Vec(_)) {
-            return;
-        }
+    // The panel's own background covers the whole plot: the <rect> above stands in for it.
+    if matches!(s, Shape::Rect(r) if r.rect.contains_rect(area)) {
+        return;
     }
     let pts = |p: &[eframe::egui::Pos2]| p.iter().map(|p| format!("{:.1},{:.1}", p.x, p.y)).collect::<Vec<_>>().join(" ");
     match s {
@@ -115,8 +143,13 @@ mod tests {
         let area = Rect::from_min_max(pos2(0.0, 0.0), pos2(100.0, 50.0));
         let inside = Shape::line_segment([pos2(1.0, 1.0), pos2(90.0, 40.0)], Stroke::new(1.0, Color32::RED));
         let outside = Shape::line_segment([pos2(200.0, 1.0), pos2(300.0, 40.0)], Stroke::new(1.0, Color32::RED));
-        let svg = from_shapes([inside, outside].iter(), area, Color32::BLACK);
-        assert_eq!(svg.matches("<line").count(), 1);
+        // Zoomed in: the trace runs past the plot and is clipped, not dropped.
+        let across = Shape::line_segment([pos2(-50.0, 1.0), pos2(150.0, 40.0)], Stroke::new(1.0, Color32::RED));
+        let bg = Shape::rect_filled(Rect::EVERYTHING, 0.0, Color32::GRAY);
+        let svg = from_shapes([&bg, &inside, &outside, &across].into_iter().map(|s| (Rect::EVERYTHING, s)), area, Color32::BLACK);
+        assert_eq!(svg.matches("<line").count(), 2);
+        assert_eq!(svg.matches("<rect").count(), 2, "background and clip only");
+        assert!(svg.contains(r#"clip-path="url(#c0)""#));
         assert!(svg.contains(r##"stroke="#ff0000""##));
     }
 }

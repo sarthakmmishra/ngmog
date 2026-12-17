@@ -29,7 +29,8 @@ pub fn command_for(netlist: &Path) -> std::io::Result<(Command, Option<PathBuf>)
         cmd.arg("-r").arg(raw.file_name().unwrap());
         Some(dir.join(raw.file_name().unwrap()))
     };
-    cmd.arg(netlist.file_name().unwrap());
+    // "./name": a netlist called "-o.cir" must not read as an option.
+    cmd.arg(Path::new(".").join(netlist.file_name().unwrap()));
     Ok((cmd, raw))
 }
 
@@ -129,9 +130,9 @@ mod tests {
         let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
         let (c, raw) = command_for(&d.join("rc_step.cir")).unwrap();
         assert_eq!(raw, Some(d.join("rc_step.raw")));
-        assert_eq!(c.get_args().collect::<Vec<_>>(), ["-b", "-r", "rc_step.raw", "rc_step.cir"]);
+        assert_eq!(c.get_args().collect::<Vec<_>>(), ["-b", "-r", "rc_step.raw", "./rc_step.cir"]);
         let (c, raw) = command_for(&d.join("multi.cir")).unwrap();
         assert_eq!(raw, None);
-        assert_eq!(c.get_args().collect::<Vec<_>>(), ["-b", "multi.cir"]);
+        assert_eq!(c.get_args().collect::<Vec<_>>(), ["-b", "./multi.cir"]);
     }
 }

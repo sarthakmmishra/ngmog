@@ -25,15 +25,15 @@ enum Tok {
     Op(char),
 }
 
-/// SPICE scale suffixes. `meg` must be checked before `m`.
-fn suffix(s: &str) -> Option<(f64, usize)> {
-    let l = s.to_ascii_lowercase();
+/// SPICE scale suffix at the start of `cs`: (multiplier, chars used). `meg` before `m`.
+fn suffix(cs: &[char]) -> Option<(f64, usize)> {
+    let l: String = cs.iter().take(3).flat_map(|c| c.to_lowercase()).collect();
     for (p, m) in [
         ("meg", 1e6), ("mil", 25.4e-6), ("t", 1e12), ("g", 1e9), ("k", 1e3), ("m", 1e-3),
         ("u", 1e-6), ("µ", 1e-6), ("n", 1e-9), ("p", 1e-12), ("f", 1e-15), ("a", 1e-18),
     ] {
         if l.starts_with(p) {
-            return Some((m, p.len()));
+            return Some((m, p.chars().count()));
         }
     }
     None
@@ -82,8 +82,7 @@ fn lex(src: &str, is_func: &dyn Fn(&str) -> bool) -> Result<Vec<Tok>> {
                 }
             }
             let mut v: f64 = cs[start..i].iter().collect::<String>().parse()?;
-            let rest: String = cs[i..].iter().collect();
-            if let Some((m, n)) = suffix(&rest) {
+            if let Some((m, n)) = suffix(&cs[i..]) {
                 v *= m;
                 i += n;
             }
@@ -285,7 +284,6 @@ pub fn parse(src: &str, is_func: &dyn Fn(&str) -> bool) -> Result<Expr> {
     Ok(e)
 }
 
-/// Split `name = expr` definitions. Returns `(Some(name), expr)` or `(None, src)`.
 /// A plain (possibly negative) SPICE number such as `1.8`, `-40` or `2.2u`.
 pub fn parse_number(s: &str) -> Option<f64> {
     match parse(s, &|_| false).ok()? {
@@ -298,6 +296,7 @@ pub fn parse_number(s: &str) -> Option<f64> {
     }
 }
 
+/// Split `name = expr` definitions. Returns `(Some(name), expr)` or `(None, src)`.
 pub fn split_def(src: &str) -> (Option<&str>, &str) {
     if let Some((l, r)) = src.split_once('=') {
         let l = l.trim();

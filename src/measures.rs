@@ -54,6 +54,8 @@ pub fn check(data: &[Dataset], file: usize, defs: &HashMap<String, String>, m: &
     };
     let nums: Vec<f64> = match &v {
         Value::S(c) => vec![c.re],
+        // An operating point is a one-sample wave: it reads as a number everywhere else too.
+        Value::W(w) if w.len() == 1 => vec![w.y.get(0).re],
         Value::F(ms) if ms.iter().all(|(_, v)| matches!(v, Value::S(_))) => {
             ms.iter().map(|(_, v)| if let Value::S(c) = v { c.re } else { f64::NAN }).collect()
         }
